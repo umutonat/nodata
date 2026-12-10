@@ -115,7 +115,7 @@ struct JournalHint {
             guard fingerprint.count == 4, let revision = integer(), let floor = integer(), let count = integer(),
                   count <= UInt64(raw.count / 64)
             else { return nil }
-            var locations: [String: RecordLocation] = [:]
+            var locations: DocumentTable = [:]
             locations.reserveCapacity(Int(count))
             for _ in 0 ..< count {
                 guard let id = string(), let offset = integer(), let length = integer(), let position = integer(),

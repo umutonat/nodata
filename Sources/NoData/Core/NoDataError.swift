@@ -26,6 +26,8 @@ public enum NoDataError: Error, Equatable, LocalizedError {
     case encryptionMismatch
     case decryptionFailed
     case rollbackFailed
+    case invalidQuery
+    case uniqueConstraintViolated
 
     public var errorDescription: String? {
         switch self {
@@ -54,6 +56,8 @@ public enum NoDataError: Error, Equatable, LocalizedError {
         case .encryptionMismatch: "Database encryption does not match the configured key."
         case .decryptionFailed: "Record could not be decrypted or authenticated."
         case .rollbackFailed: "A failed write could not be rolled back; its outcome is known only after reopening."
+        case .invalidQuery: "Query range, limit, or offset is not supported."
+        case .uniqueConstraintViolated: "Another document already has this key in a unique index."
         }
     }
 }

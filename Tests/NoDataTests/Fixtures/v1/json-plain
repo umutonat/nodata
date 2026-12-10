@@ -1,0 +1,4 @@
+[{"id":"a","collection":"NoDataTests.Note","revision":1,"fields":{"counters":{"views":3},"title":"first","tags":["fixture"],"unsignedCounters":{"likes":18446744073709551615}}},{"id":"b","collection":"NoDataTests.Note","revision":2,"fields":{"counters":{"views":3},"unsignedCounters":{"likes":18446744073709551615},"tags":["fixture"],"title":"second"}},{"id":"c","collection":"NoDataTests.Note","revision":3,"fields":{"unsignedCounters":{"likes":18446744073709551615},"title":"third","tags":["fixture"],"counters":{"views":3}}}]	a0e9bf45
+{"fields":{"counters":{"views":3},"tags":["fixture"],"title":"first, edited","unsignedCounters":{"likes":18446744073709551615}},"collection":"NoDataTests.Note","revision":4,"id":"a"}	60e5fec6
+{"collection":"NoDataTests.Note","revision":5,"id":"b"}	9f9ee435
+{"collection":"NoDataTests.Note","id":"d","revision":6,"fields":{"unsignedCounters":{"likes":18446744073709551615},"counters":{"views":3},"tags":["fixture"],"title":"fourth"}}	4c3af386

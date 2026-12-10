@@ -17,6 +17,12 @@ enum CandidateReads {
         #endif
     }
 
+    /// Restores the order of `ids` to results that come back in ID order, dropping IDs that were not found.
+    static func ordered<Value>(_ found: [(id: String, value: Value)], as ids: some Sequence<String>) -> [(id: String, value: Value)] {
+        let values = Dictionary(found.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { id in values[id].map { (id: id, value: $0) } }
+    }
+
     /// Sorts entries into file order and groups those that share a record.
     static func grouped(_ entries: [Entry]) -> [[Entry]] {
         let ordered = entries.sorted { first, second in
@@ -67,8 +73,12 @@ enum CandidateReads {
     static func collect<Value: Sendable>(
         _ entries: [Entry], from url: URL,
         readRecord: @escaping @Sendable (RecordLocation, FileHandle) throws -> Data,
-        decode: @escaping @Sendable (_ entries: [Entry], _ bytes: [Data], _ whole: Bool) throws -> [(id: String, value: Value)]
+        decode: @escaping @Sendable (
+            _ entries: [Entry], _ bytes: [Data], _ whole: Bool, _ reader: FileHandle
+        ) throws -> [(id: String, value: Value)]
     ) async throws -> [(id: String, value: Value)] {
+        let state = Signposts.signposter.beginInterval("Candidate reads")
+        defer { Signposts.signposter.endInterval("Candidate reads", state) }
         let groups = grouped(entries)
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
@@ -88,9 +98,9 @@ enum CandidateReads {
                 group.addTask {
                     try jobs.flatMap { entries in
                         if let elements = try elements(of: entries, from: reader) {
-                            return try decode(entries, elements, false)
+                            return try decode(entries, elements, false, reader)
                         }
-                        return try decode(entries, [readRecord(entries[0].location, reader)], true)
+                        return try decode(entries, [readRecord(entries[0].location, reader)], true, reader)
                     }
                 }
                 outstanding += 1

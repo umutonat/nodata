@@ -11,7 +11,7 @@ enum ProtobufWireDecoder {
         }
     }
 
-    private struct Reader {
+    struct Reader {
         let buffer: UnsafeRawBufferPointer
         var index: Int
         let end: Int
@@ -124,12 +124,7 @@ enum ProtobufWireDecoder {
         }
 
         mutating func string() throws -> String {
-            let range = try lengthDelimited()
-            let bytes = UnsafeRawBufferPointer(rebasing: buffer[range])
-            let string = String(decoding: bytes, as: UTF8.self)
-            // Decoding replaces invalid UTF-8, so a lossless round trip proves the bytes were valid.
-            guard string.utf8.elementsEqual(bytes) else { throw NoDataError.corruptLog }
-            return string
+            try ProtobufWireScalar.string(buffer, lengthDelimited())
         }
 
         mutating func skip(_ wireType: UInt64) throws {

@@ -1,0 +1,61 @@
+name: CI
+
+# Pushes run only the quick checks; the heavy
+# suite (crash, long fuzz, simulators, docs) runs on demand or weekly.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full suite
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
+      - name: Test
+        run: swift test
+
+  full:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full)
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: |
+          brew install swiftformat
+          swiftformat Sources Tests --lint
+      - name: Longer fuzz and model runs
+        run: NODATA_FUZZ_ITERATIONS=5000 NODATA_MODEL_STEPS=2000 swift test --filter 'FuzzTests|ModelTests'
+      - name: Crash test
+        run: |
+          swift build --product NoDataCrashWriter
+          NODATA_CRASH_TEST=20 swift test --filter CrashTests
+      - name: Release and simulator builds
+        run: |
+          swift build -c release --target NoData
+          swift build --target NoData --triple arm64-apple-ios17.0-simulator --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          swift build --target NoData --triple arm64-apple-watchos10.0-simulator --sdk "$(xcrun --sdk watchsimulator --show-sdk-path)"
+      - name: Documentation
+        run: xcodebuild docbuild -scheme NoData -destination 'generic/platform=macOS' -derivedDataPath .build/docc

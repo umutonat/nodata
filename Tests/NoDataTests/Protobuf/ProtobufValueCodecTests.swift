@@ -38,6 +38,33 @@ struct ProtobufValueCodecTests {
         #expect(throws: NoDataError.corruptLog) { try ProtobufValueCodec.decode(invalid) }
     }
 
+    @Test func directDecoderMatchesTreeDecoderWithoutFallback() throws {
+        let note = Note(title: "Saved", tags: ["ios", "é"], counters: ["a": -5], unsignedCounters: ["b": UInt64.max])
+        let fixture = ProtobufCodecFixture(
+            data: Data([0, 1, 254]), date: Date(timeIntervalSinceReferenceDate: 12345.5), note: note, absent: nil
+        )
+        let document = BenchmarkDocument(
+            number: 7, title: "Nested", category: "c", payload: "p",
+            metadata: BenchmarkMetadata(
+                source: "s", tags: ["x"], details: BenchmarkDetails(region: "r", score: 1.5, flags: ["on": true])
+            )
+        )
+        let large = Dictionary(uniqueKeysWithValues: (0 ..< 40).map { ("key\($0)", $0) })
+        #expect(try ProtobufDirectDecoder.decode(Note.self, from: ProtobufValueCodec.encode(ProtobufValueEncoder.encode(note))) == note)
+        #expect(try ProtobufDirectDecoder.decode(
+            ProtobufCodecFixture.self, from: ProtobufValueCodec.encode(ProtobufValueEncoder.encode(fixture))
+        ) == fixture)
+        #expect(try ProtobufDirectDecoder.decode(
+            BenchmarkDocument.self, from: ProtobufValueCodec.encode(ProtobufValueEncoder.encode(document))
+        ) == document)
+        #expect(try ProtobufDirectDecoder.decode(
+            [String: Int].self, from: ProtobufValueCodec.encode(ProtobufValueEncoder.encode(large))
+        ) == large)
+        #expect(throws: DecodingError.self) {
+            try ProtobufDirectDecoder.decode(BenchmarkDocument.self, from: ProtobufValueCodec.encode(ProtobufValueEncoder.encode(note)))
+        }
+    }
+
     @Test func directlyEncodesNestedSwiftStructs() throws {
         let value = Note(
             title: "Direct", tags: ["swift", "local"],

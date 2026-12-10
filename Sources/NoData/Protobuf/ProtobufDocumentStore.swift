@@ -16,11 +16,15 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     private let cipher: JournalCipher
     private let encryption: NoDataEncryption?
     private let protection: FileProtectionType?
+    private let durability: NoDataDurability
+    private let compression: NoDataCompression
     private var indexes: SecondaryIndexes<Value>
+    /// The journal state a saved `.index` must match; loaded on first index use, then cleared.
+    private var savedIndexState: (revision: UInt64, length: UInt64)?
     private var hintedLength: UInt64 = 0
     /// Set last in `init`; a throwing init still runs `deinit`, which must not persist a partial index.
     private var isOpen = false
-    private var locations: [String: RecordLocation] = [:]
+    private var locations: DocumentTable = [:]
     private var revision: UInt64 = 0
     private var historyFloor: UInt64 = 0
     private var rollbackPending = false
@@ -41,14 +45,17 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     init(
         at url: URL, maximumLiveDocuments: Int? = nil, hintThreshold: UInt64? = 1 << 20,
         indexes: [NoDataIndex<Value>] = [], encryption: NoDataEncryption? = nil,
-        protection: FileProtectionType? = nil, failure: (@Sendable (JournalFaultPoint) throws -> Void)? = nil
+        protection: FileProtectionType? = nil, durability: NoDataDurability = .standard,
+        compression: NoDataCompression = .none, failure: (@Sendable (JournalFaultPoint) throws -> Void)? = nil
     ) throws {
+        self.compression = compression
         self.url = url
         self.maximumLiveDocuments = maximumLiveDocuments
         self.hintThreshold = hintThreshold
         self.indexes = try SecondaryIndexes(indexes)
         self.encryption = encryption
         self.protection = protection
+        self.durability = durability
         self.failure = failure
         let collectionName = String(reflecting: Value.self)
         collection = collectionName
@@ -170,10 +177,8 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         hintedLength = covered
         commits.reset(durableLength: offset)
         _ = try handle.seekToEnd()
-        if hintThreshold != nil, !self.indexes.isEmpty, let saved = IndexSnapshot.load(
-            for: url, signature: self.indexes.signature, revision: loadedRevision, length: offset, cipher: cipher
-        ), saved.count == loadedLocations.count, saved.keys.allSatisfy({ loadedLocations[$0] != nil }) {
-            self.indexes.install(keysByID: saved)
+        if hintThreshold != nil, !indexes.isEmpty {
+            savedIndexState = (revision: loadedRevision, length: offset)
         }
         isOpen = true
     }
@@ -190,7 +195,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         }
         if indexes.isBuilt {
             try? IndexSnapshot.write(
-                indexes.currentKeys, signature: indexes.signature, revision: revision, length: length,
+                indexes.snapshot(locations), signature: indexes.signature, revision: revision, length: length,
                 for: url, cipher: cipher, protection: protection
             )
         }
@@ -224,10 +229,11 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     private func awaitDurable(_ end: UInt64) async throws {
         let handle = handle
         let failure = failure
+        let durability = durability
         try await commits.waitUntilDurable(
             end,
             appendedLength: { try handle.offset() },
-            synchronize: { await JournalSync.synchronize(handle, failure: failure) },
+            synchronize: { await JournalSync.synchronize(handle, durability: durability, failure: failure) },
             completed: { done in
                 for commit in done where self.observers.hasSubscribers {
                     self.observers.publish(commit.changes)
@@ -242,10 +248,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     private func undo(_ commits: [PendingCommit<Value>], error: any Error) -> any Error {
         guard let oldest = commits.first else { return error }
         for commit in commits.reversed() {
-            for previous in commit.previousLocations.reversed() {
-                locations[previous.id] = previous.location
-            }
-            indexes.revert(commit.indexUpdates)
+            indexes.revert(commit.indexUpdates, previous: commit.previousLocations, to: &locations)
             revision = commit.previousRevision
         }
         do {
@@ -302,7 +305,13 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         let ids = entries.map(\.id)
         try validateIDs(ids)
         guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
-        let prepared = try entries.map { try (id: $0.id, payload: encode($0.value), deleted: false) }
+        let compression = compression
+        let payloads = try await ParallelMap.map(entries.map(\.value)) {
+            try PayloadCompression.compress(ProtobufValueCodec.encode(ProtobufValueEncoder.encode($0)), using: compression)
+        }
+        // Encoding may have suspended, letting another write add one of these IDs.
+        guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
+        let prepared = zip(ids, payloads).map { (id: $0, payload: $1, deleted: false) }
         return try await append(prepared, values: entries.map(\.value))
     }
 
@@ -365,7 +374,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         guard indexes.contains(name) else { throw NoDataError.unknownIndex }
         try await buildIndexesIfNeeded()
         try await settle()
-        return try await values(of: indexes.ids(in: name, matching: key)) { _ in true }
+        return try await values(of: indexes.ids(in: name, matching: key, table: locations)) { _ in true }
     }
 
     func query(_ predicate: Predicate<Value>) async throws -> [(id: String, value: Value)] {
@@ -373,7 +382,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         if indexes.covers(terms) {
             try await buildIndexesIfNeeded()
             try await settle()
-            if let candidates = indexes.candidates(for: terms) {
+            if let candidates = indexes.candidates(for: terms, table: locations) {
                 return try await values(of: Array(candidates)) { try predicate.evaluate($0) }
             }
         }
@@ -394,39 +403,161 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         return try await CandidateReads.collect(
             ids.compactMap { id in locations[id].map { (id: id, location: $0) } }, from: url,
             readRecord: { try Self.readBatchData(at: $0, from: $1) }
-        ) { entries, bytes, whole in
-            let records: [Nodata_Storage_Record]
+        ) { entries, bytes, whole, reader in
             if whole {
-                let batch = try Self.decodeBatch(bytes[0])
-                records = try entries.map { entry in
-                    guard batch.records.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }
-                    return batch.records[entry.location.position]
-                }
-            } else {
-                records = try bytes.map { element in
-                    do { return try Nodata_Storage_Record(serializedBytes: element) }
-                    catch { throw NoDataError.corruptLog }
-                }
+                return try Self.matchBatch(bytes[0], entries: entries, cipher: cipher, reader: reader, filter: filter)
             }
-            return try zip(entries, records).compactMap { entry, record in
-                guard record.id == entry.id, record.revision == entry.location.revision, !record.deleted else {
-                    throw NoDataError.corruptLog
-                }
-                let value = try ProtobufValueCodec.decode(
-                    Value.self, from: cipher.openElement(record.payload, id: record.id, revision: record.revision)
-                )
+            return try zip(entries, bytes).compactMap { entry, element in
+                let record = try element.withUnsafeBytes { try ProtobufRecordView($0, record: 0 ..< $0.count) }
+                let value = try Self.value(of: record, in: element, for: entry, cipher: cipher, reader: reader)
                 return try filter(value) ? (id: entry.id, value: value) : nil
             }
         }
     }
 
-    private func buildIndexesIfNeeded() async throws {
-        guard !indexes.isBuilt else { return }
-        let extract = indexes.extractor
-        let entries = try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
-        if !indexes.isBuilt, !commits.hasPending {
-            indexes.install(entries)
+    /// Decodes the entries' records from one batch, reading payloads in place when the batch parses as views.
+    private static func matchBatch(
+        _ data: Data, entries: [(id: String, location: RecordLocation)], cipher: JournalCipher, reader: FileHandle,
+        filter: (Value) throws -> Bool
+    ) throws -> [(id: String, value: Value)] {
+        guard let records = ProtobufRecordView.records(in: data) else { throw NoDataError.corruptLog }
+        return try entries.compactMap { entry in
+            guard records.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }
+            let value = try value(
+                of: records[entry.location.position], in: data, for: entry, cipher: cipher, reader: reader
+            )
+            return try filter(value) ? (id: entry.id, value: value) : nil
         }
+    }
+
+    private static func value(
+        of record: ProtobufRecordView, in data: Data, for entry: (id: String, location: RecordLocation),
+        cipher: JournalCipher, reader: FileHandle
+    ) throws -> Value {
+        guard record.id == entry.id, record.revision == entry.location.revision, !record.deleted else {
+            throw NoDataError.corruptLog
+        }
+        let payload = data[(data.startIndex + record.payload.lowerBound) ..< (data.startIndex + record.payload.upperBound)]
+        return try ProtobufValueCodec.decode(
+            Value.self,
+            from: resolvedPayload(payload, id: record.id, revision: record.revision, cipher: cipher, reader: reader)
+        )
+    }
+
+    /// Opens a stored payload and, when it is a patch, rebuilds the full document from the records it builds on.
+    private static func resolvedPayload(
+        _ stored: Data, id: String, revision: UInt64, cipher: JournalCipher, reader: FileHandle
+    ) throws -> Data {
+        let opened = try cipher.openElement(stored, id: id, revision: revision)
+        guard opened.first == ProtobufPatch.marker else { return opened }
+        let patch = try ProtobufPatch(opened)
+        guard patch.depth >= 1, Int(patch.depth) <= ProtobufPatch.maximumDepth, patch.base.revision < revision,
+              patch.base.length <= maximumFrameSize, patch.base.offset >= 4
+        else {
+            throw NoDataError.corruptLog
+        }
+        let (record, data) = try storedRecord(at: patch.base, reader: reader)
+        guard record.id == id, record.revision == patch.base.revision, !record.deleted else {
+            throw NoDataError.corruptLog
+        }
+        let basePayload = data[(data.startIndex + record.payload.lowerBound) ..< (data.startIndex + record.payload.upperBound)]
+        var full = try PayloadCompression.decompress(
+            resolvedPayload(basePayload, id: id, revision: record.revision, cipher: cipher, reader: reader)
+        )
+        // Concatenated `Object` messages merge, and a repeated map key keeps its last value.
+        full.append(patch.changed)
+        return full
+    }
+
+    /// Reads and verifies one record, from its element span when it has one.
+    private static func storedRecord(
+        at location: RecordLocation, reader: FileHandle
+    ) throws -> (record: ProtobufRecordView, data: Data) {
+        if let element = location.element {
+            guard element.range.upperBound <= location.length else { throw NoDataError.corruptLog }
+            let bytes = try CandidateReads.read(
+                reader, at: location.offset + UInt64(element.range.lowerBound), count: element.range.count
+            )
+            guard JournalChecksum.value(of: bytes) == element.checksum else { throw NoDataError.corruptLog }
+            return try (bytes.withUnsafeBytes { try ProtobufRecordView($0, record: 0 ..< $0.count) }, bytes)
+        }
+        let data = try readBatchData(at: location, from: reader)
+        guard let records = ProtobufRecordView.records(in: data), records.indices.contains(location.position) else {
+            throw NoDataError.corruptLog
+        }
+        return (records[location.position], data)
+    }
+
+    /// Builds from a full scan, retrying if a write lands during the scan so no write is missed.
+    private func buildIndexesIfNeeded() async throws {
+        if let saved = savedIndexState {
+            savedIndexState = nil
+            if saved.revision == revision, !commits.hasPending, let contents = IndexSnapshot.load(
+                for: url, signature: indexes.signature, revision: saved.revision, length: saved.length, cipher: cipher
+            ) {
+                _ = indexes.install(keys: contents.keys, documents: contents.documents, table: locations)
+            }
+        }
+        while !indexes.isBuilt {
+            try await settle()
+            let start = revision
+            let extract = indexes.extractor
+            let entries = try await Signposts.interval("Index build") {
+                try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
+            }
+            if !indexes.isBuilt, !commits.hasPending, revision == start {
+                indexes.install(entries, table: locations)
+            }
+        }
+    }
+
+    /// Unique indexes must exist before writes so each write can be checked.
+    func prepareForWrites() async throws {
+        if indexes.needsBuildBeforeWrites {
+            try await buildIndexesIfNeeded()
+        }
+    }
+
+    func query(
+        index name: String, range: IndexRange, descending: Bool, limit: Int?, offset: Int
+    ) async throws -> [(id: String, value: Value)] {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        let ids = try indexes.ids(
+            in: name, range: range, descending: descending, limit: limit.map { $0 + offset }, table: locations
+        )
+        .dropFirst(offset)
+        return try await CandidateReads.ordered(values(of: Array(ids)) { _ in true }, as: ids)
+    }
+
+    func count(index name: String, equals key: IndexKey?, range: IndexRange) async throws -> Int {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        if let key {
+            return try indexes.count(in: name, matching: key)
+        }
+        return try indexes.count(in: name, range: range)
+    }
+
+    func ids() async throws -> [String] {
+        try await settle()
+        return locations.keys.sorted()
+    }
+
+    func documents(ids: [String]) async throws -> [(id: String, value: Value)] {
+        try await settle()
+        return try await CandidateReads.ordered(values(of: ids) { _ in true }, as: ids)
+    }
+
+    func search(index name: String, words: [IndexKey], prefix: Bool) async throws -> [(id: String, value: Value)] {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        return try await values(
+            of: indexes.ids(in: name, allOf: words, lastIsPrefix: prefix, table: locations)
+        ) { _ in true }
     }
 
     func query(where predicate: @escaping @Sendable (Value) -> Bool) async throws -> [(id: String, value: Value)] {
@@ -459,22 +590,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
                 let data = try Self.readBatchData(at: location, from: reader)
                 let cipher = cipher
                 group.addTask {
-                    let batch = try Self.decodeBatch(data)
-                    var partial: [(id: String, value: Value)] = []
-                    for entry in batchEntries {
-                        guard batch.records.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }
-                        let record = batch.records[entry.location.position]
-                        guard record.id == entry.id, record.revision == entry.location.revision, !record.deleted else {
-                            throw NoDataError.corruptLog
-                        }
-                        let value = try ProtobufValueCodec.decode(
-                            Value.self, from: cipher.openElement(record.payload, id: record.id, revision: record.revision)
-                        )
-                        if predicate(value) {
-                            partial.append((id: entry.id, value: value))
-                        }
-                    }
-                    return partial
+                    try Self.matchBatch(data, entries: batchEntries, cipher: cipher, reader: reader, filter: predicate)
                 }
                 outstanding += 1
                 if outstanding >= workerCount, let partial = try await group.next() {
@@ -507,10 +623,17 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
 
     @discardableResult
     func update(id: String, mutate: @Sendable (inout Value) -> Void) async throws -> Value {
+        try validateIDs([id])
         try await settle()
-        guard var value = try committedValue(id: id) else { throw NoDataError.documentNotFound }
+        guard var value = try committedValue(id: id), let location = locations[id] else {
+            throw NoDataError.documentNotFound
+        }
+        let original = try ProtobufValueEncoder.encode(value)
         mutate(&value)
-        _ = try await put(value, id: id)
+        _ = try await append(
+            [(id: id, payload: updatePayload(value, original: original, base: location), deleted: false)],
+            values: [value]
+        )
         return value
     }
 
@@ -519,9 +642,12 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         try validateIDs(ids)
         try await settle()
         let prepared = try ids.map { id -> (id: String, value: Value, payload: Data) in
-            guard var value = try committedValue(id: id) else { throw NoDataError.documentNotFound }
+            guard var value = try committedValue(id: id), let location = locations[id] else {
+                throw NoDataError.documentNotFound
+            }
+            let original = try ProtobufValueEncoder.encode(value)
             mutate(&value)
-            return try (id: id, value: value, payload: encode(value))
+            return try (id: id, value: value, payload: updatePayload(value, original: original, base: location))
         }
         _ = try await append(
             prepared.map { (id: $0.id, payload: $0.payload, deleted: false) }, values: prepared.map(\.value)
@@ -604,6 +730,19 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     func compact(through acknowledgedRevision: UInt64) async throws {
+        try await Signposts.interval("Compact") { try await compactJournal(through: acknowledgedRevision) }
+    }
+
+    /// Compacts when the journal is large and mostly overwritten or deleted documents.
+    func compactIfWasteful(_ policy: NoDataCompaction) async throws {
+        guard case let .automatic(ratio, minimum) = policy, !observers.hasSubscribers, !commits.hasPending,
+              let length = try? handle.seekToEnd(), length >= minimum,
+              Double(length - min(length, locations.liveBytes)) > Double(length) * ratio
+        else { return }
+        try await compact(through: revision)
+    }
+
+    private func compactJournal(through acknowledgedRevision: UInt64) async throws {
         try await settle()
         guard acknowledgedRevision == revision else { throw NoDataError.unacknowledgedChanges }
         guard !observers.hasSubscribers else { throw NoDataError.compactionBlocked }
@@ -614,7 +753,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         }
 
         let pending = try JournalReplacement.prepare(for: url, protection: protection)
-        var compactedLocations: [String: RecordLocation] = [:]
+        var compactedLocations: DocumentTable = [:]
         var offset: UInt64 = 0
         var directorySynced = true
         do {
@@ -656,7 +795,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             let replacement = try JournalReplacement.commit(pending, replacing: url, failure: failure)
             try? handle.close()
             handle = replacement.handle
-            locations = compactedLocations
+            locations.relocate(to: compactedLocations)
             cachedBatch = nil
             cachedFrame = nil
             historyFloor = revision
@@ -674,20 +813,27 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         }
     }
 
-    /// Rewrites an older-key payload with the current key, so compaction completes key rotation.
+    /// Rewrites a payload as a full document sealed with the current key, so compaction completes key rotation and
+    /// replaces patches, whose base records the compacted journal no longer has.
     private func reseal(_ record: Nodata_Storage_Record) throws -> Nodata_Storage_Record {
-        guard cipher.isEncrypted else { return record }
+        let opened = try cipher.openElement(record.payload, id: record.id, revision: record.revision)
+        guard cipher.isEncrypted || opened.first == ProtobufPatch.marker else { return record }
         var resealed = record
-        resealed.payload = try cipher.sealElement(
-            cipher.openElement(record.payload, id: record.id, revision: record.revision),
-            id: record.id, revision: record.revision
-        )
+        let full = try opened.first == ProtobufPatch.marker
+            ? PayloadCompression.compress(
+                PayloadCompression.decompress(Self.resolvedPayload(
+                    record.payload, id: record.id, revision: record.revision, cipher: cipher, reader: handle
+                )),
+                using: compression
+            )
+            : opened
+        resealed.payload = try cipher.sealElement(full, id: record.id, revision: record.revision)
         return resealed
     }
 
     private static func writeSnapshot(
         _ records: [Nodata_Storage_Record], to output: FileHandle,
-        offset: inout UInt64, locations: inout [String: RecordLocation]
+        offset: inout UInt64, locations: inout DocumentTable
     ) throws {
         guard !records.isEmpty else { return }
         var batch = Nodata_Storage_Batch()
@@ -788,7 +934,9 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
                 try visit(ProtobufChange(
                     revision: record.revision, id: record.id,
                     payload: record.deleted
-                        ? nil : cipher.openElement(record.payload, id: record.id, revision: record.revision)
+                        ? nil : Self.resolvedPayload(
+                            record.payload, id: record.id, revision: record.revision, cipher: cipher, reader: handle
+                        )
                 ))
                 count += 1
                 if let limit, count >= limit {
@@ -852,8 +1000,29 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         return data
     }
 
+    /// A patch with only the changed top-level fields when the document is large, nothing was removed, and the chain
+    /// of earlier patches is short; otherwise the whole document.
+    private func updatePayload(_ value: Value, original: [String: JSONValue], base: RecordLocation) throws -> Data {
+        let fields = try ProtobufValueEncoder.encode(value)
+        let full = try ProtobufValueCodec.encode(fields)
+        guard full.count >= ProtobufPatch.minimumDocumentSize, original.keys.allSatisfy({ fields[$0] != nil }) else {
+            return PayloadCompression.compress(full, using: compression)
+        }
+        let changed = fields.filter { original[$0.key] != $0.value }
+        guard changed.count < fields.count else { return PayloadCompression.compress(full, using: compression) }
+        let (record, data) = try Self.storedRecord(at: base, reader: handle)
+        let basePayload = data[(data.startIndex + record.payload.lowerBound) ..< (data.startIndex + record.payload.upperBound)]
+        let opened = try cipher.openElement(basePayload, id: record.id, revision: record.revision)
+        let depth = ProtobufPatch.depth(of: opened) + 1
+        let patch = try ProtobufPatch(depth: UInt8(depth), base: base, changed: ProtobufValueCodec.encode(changed)).encoded()
+        guard depth <= ProtobufPatch.maximumDepth, patch.count * 2 < full.count else {
+            return PayloadCompression.compress(full, using: compression)
+        }
+        return patch
+    }
+
     private func encode(_ value: Value) throws -> Data {
-        try ProtobufValueCodec.encode(ProtobufValueEncoder.encode(value))
+        try PayloadCompression.compress(ProtobufValueCodec.encode(ProtobufValueEncoder.encode(value)), using: compression)
     }
 
     private func decode(_ data: Data) throws -> Value {
@@ -861,7 +1030,9 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     private func decode(_ record: Nodata_Storage_Record) throws -> Value {
-        try decode(cipher.openElement(record.payload, id: record.id, revision: record.revision))
+        try decode(Self.resolvedPayload(
+            record.payload, id: record.id, revision: record.revision, cipher: cipher, reader: handle
+        ))
     }
 
     private func visitValues(_ visit: (String, Value) throws -> Void) throws {
@@ -903,7 +1074,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
                 throw NoDataError.capacityExceeded
             }
         }
-        let pendingIndex = indexes.updates(ids: entries.map(\.id), values: values)
+        let pendingIndex = try indexes.updates(ids: entries.map(\.id), values: values, table: locations)
         let published: [NoDataChange<Value>] = if observers.hasSubscribers {
             entries.enumerated().map { index, entry in
                 NoDataChange(id: entry.id, revision: revision + UInt64(index) + 1, value: values[index])
@@ -946,11 +1117,8 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             previousLocations: applied.map { (id: $0.id, location: locations[$0.id]) },
             indexUpdates: pendingIndex, changes: published
         )
-        for change in applied {
-            locations[change.id] = change.location
-        }
+        indexes.apply(pendingIndex, locations: applied, to: &locations)
         revision = batch.records[batch.records.count - 1].revision
-        indexes.apply(pendingIndex)
         commits.add(commit, end: end)
         try await awaitDurable(end)
         return batch.records.map { WriteReceipt(id: $0.id, revision: $0.revision) }

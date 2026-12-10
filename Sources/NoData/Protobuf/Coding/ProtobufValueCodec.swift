@@ -9,10 +9,14 @@ enum ProtobufValueCodec {
     }
 
     static func decode(_ data: Data) throws -> [String: JSONValue] {
-        try ProtobufWireDecoder.object(data)
+        try ProtobufWireDecoder.object(PayloadCompression.decompress(data))
     }
 
-    static func decode<Value: Decodable>(_ type: Value.Type, from data: Data) throws -> Value {
+    static func decode<Value: Decodable>(_ type: Value.Type, from stored: Data) throws -> Value {
+        let data = try PayloadCompression.decompress(stored)
+        if let value = try? ProtobufDirectDecoder.decode(type, from: data) {
+            return value
+        }
         let fields = try decode(data)
         do {
             return try ProtobufValueDecoder.decode(type, fields: fields)

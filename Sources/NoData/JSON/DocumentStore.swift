@@ -11,11 +11,14 @@ actor DocumentStore<Value: Codable & Sendable> {
     private let cipher: JournalCipher
     private let encryption: NoDataEncryption?
     private let protection: FileProtectionType?
+    private let durability: NoDataDurability
     private var indexes: SecondaryIndexes<Value>
+    /// The journal state a saved `.index` must match; loaded on first index use, then cleared.
+    private var savedIndexState: (revision: UInt64, length: UInt64)?
     private var hintedLength: UInt64 = 0
     /// Set last in `init`; a throwing init still runs `deinit`, which must not persist a partial index.
     private var isOpen = false
-    private var locations: [String: RecordLocation] = [:]
+    private var locations: DocumentTable = [:]
     private var revision: UInt64 = 0
     private var historyFloor: UInt64 = 0
     private var rollbackPending = false
@@ -36,7 +39,8 @@ actor DocumentStore<Value: Codable & Sendable> {
     init(
         at url: URL, maximumLiveDocuments: Int? = nil, hintThreshold: UInt64? = 1 << 20,
         indexes: [NoDataIndex<Value>] = [], encryption: NoDataEncryption? = nil,
-        protection: FileProtectionType? = nil, failure: (@Sendable (JournalFaultPoint) throws -> Void)? = nil
+        protection: FileProtectionType? = nil, durability: NoDataDurability = .standard,
+        failure: (@Sendable (JournalFaultPoint) throws -> Void)? = nil
     ) throws {
         self.url = url
         self.maximumLiveDocuments = maximumLiveDocuments
@@ -44,6 +48,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         self.indexes = try SecondaryIndexes(indexes)
         self.encryption = encryption
         self.protection = protection
+        self.durability = durability
         self.failure = failure
         let collectionName = String(reflecting: Value.self)
         collection = collectionName
@@ -139,11 +144,8 @@ actor DocumentStore<Value: Codable & Sendable> {
         hintedLength = covered
         commits.reset(durableLength: UInt64(validLength))
         _ = try handle.seekToEnd()
-        if hintThreshold != nil, !self.indexes.isEmpty, let saved = IndexSnapshot.load(
-            for: url, signature: self.indexes.signature, revision: loadedRevision, length: UInt64(validLength),
-            cipher: cipher
-        ), saved.count == loadedLocations.count, saved.keys.allSatisfy({ loadedLocations[$0] != nil }) {
-            self.indexes.install(keysByID: saved)
+        if hintThreshold != nil, !indexes.isEmpty {
+            savedIndexState = (revision: loadedRevision, length: UInt64(validLength))
         }
         isOpen = true
     }
@@ -160,7 +162,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         }
         if indexes.isBuilt {
             try? IndexSnapshot.write(
-                indexes.currentKeys, signature: indexes.signature, revision: revision, length: length,
+                indexes.snapshot(locations), signature: indexes.signature, revision: revision, length: length,
                 for: url, cipher: cipher, protection: protection
             )
         }
@@ -194,10 +196,11 @@ actor DocumentStore<Value: Codable & Sendable> {
     private func awaitDurable(_ end: UInt64) async throws {
         let handle = handle
         let failure = failure
+        let durability = durability
         try await commits.waitUntilDurable(
             end,
             appendedLength: { try handle.offset() },
-            synchronize: { await JournalSync.synchronize(handle, failure: failure) },
+            synchronize: { await JournalSync.synchronize(handle, durability: durability, failure: failure) },
             completed: { done in
                 for commit in done where self.observers.hasSubscribers {
                     self.observers.publish(commit.changes)
@@ -212,10 +215,7 @@ actor DocumentStore<Value: Codable & Sendable> {
     private func undo(_ commits: [PendingCommit<Value>], error: any Error) -> any Error {
         guard let oldest = commits.first else { return error }
         for commit in commits.reversed() {
-            for previous in commit.previousLocations.reversed() {
-                locations[previous.id] = previous.location
-            }
-            indexes.revert(commit.indexUpdates)
+            indexes.revert(commit.indexUpdates, previous: commit.previousLocations, to: &locations)
             revision = commit.previousRevision
         }
         do {
@@ -235,11 +235,8 @@ actor DocumentStore<Value: Codable & Sendable> {
             offset: offset, previousRevision: revision, previousLocations: previous,
             indexUpdates: indexUpdates, changes: published
         )
-        for change in changes {
-            locations[change.id] = change.location
-        }
+        indexes.apply(indexUpdates, locations: changes, to: &locations)
         revision = next
-        indexes.apply(indexUpdates)
         commits.add(commit, end: end)
     }
 
@@ -261,7 +258,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         guard try JSONDecoder().decode(ChangeHeader.self, from: encoded).isDelete == false else {
             throw NoDataError.invalidDocument
         }
-        let pendingIndex = indexes.updates(ids: [id], values: [value])
+        let pendingIndex = try indexes.updates(ids: [id], values: [value], table: locations)
         let (offset, length, end) = try append(Self.sealPayload(encoded, cipher: cipher))
         stage(
             offset: offset, end: end,
@@ -284,14 +281,17 @@ actor DocumentStore<Value: Codable & Sendable> {
         let ids = entries.map(\.id)
         try validateIDs(ids)
         guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
+        // Values encode on worker tasks; revisions are assigned after, since encoding may suspend.
+        let parts = try await ParallelMap.map(entries) { entry in
+            let encoder = JSONEncoder()
+            return try (id: encoder.encode(entry.id), fields: encoder.encode(entry.value))
+        }
+        guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
         if let maximumLiveDocuments, entries.count > maximumLiveDocuments - locations.count {
             throw NoDataError.capacityExceeded
         }
         guard UInt64(entries.count) <= UInt64.max - revision else { throw NoDataError.revisionExhausted }
-        let stored = entries.enumerated().map { index, entry in
-            StoredChange(revision: revision + UInt64(index) + 1, collection: collection, id: entry.id, fields: entry.value)
-        }
-        let encoded = try JSONEncoder().encode(stored)
+        let encoded = try Self.storedChanges(parts, firstRevision: revision + 1, collection: collection)
         let headers = try JSONDecoder().decode([ChangeHeader].self, from: encoded)
         guard headers.count == entries.count, headers.allSatisfy({ !$0.isDelete }) else {
             throw NoDataError.invalidDocument
@@ -302,7 +302,7 @@ actor DocumentStore<Value: Codable & Sendable> {
                 try NoDataChange(id: change.id, revision: change.revision, value: change.fields.map { try decode($0) })
             }
         }
-        let pendingIndex = indexes.updates(ids: ids, values: entries.map(\.value))
+        let pendingIndex = try indexes.updates(ids: ids, values: entries.map(\.value), table: locations)
         let onDisk = try Self.sealPayload(encoded, cipher: cipher)
         let (offset, length, end) = try append(onDisk)
         let spans = ElementSpan.list(in: onDisk, ranges: Self.elementRanges(onDisk), count: headers.count)
@@ -318,6 +318,29 @@ actor DocumentStore<Value: Codable & Sendable> {
         )
         try await awaitDurable(end)
         return headers.map { WriteReceipt(id: $0.id, revision: $0.revision) }
+    }
+
+    /// Builds the JSON `JSONEncoder` writes for `[StoredChange]` (up to key order), from separately encoded IDs and values.
+    static func storedChanges(
+        _ parts: [(id: Data, fields: Data)], firstRevision: UInt64, collection: String
+    ) throws -> Data {
+        let collectionJSON = try JSONEncoder().encode(collection)
+        var encoded = Data("[".utf8)
+        encoded.reserveCapacity(parts.reduce(2) { $0 + $1.id.count + $1.fields.count + collectionJSON.count + 64 })
+        for (index, part) in parts.enumerated() {
+            if index > 0 {
+                encoded.append(UInt8(ascii: ","))
+            }
+            encoded.append(contentsOf: "{\"revision\":\(firstRevision + UInt64(index)),\"collection\":".utf8)
+            encoded.append(collectionJSON)
+            encoded.append(contentsOf: ",\"id\":".utf8)
+            encoded.append(part.id)
+            encoded.append(contentsOf: ",\"fields\":".utf8)
+            encoded.append(part.fields)
+            encoded.append(UInt8(ascii: "}"))
+        }
+        encoded.append(UInt8(ascii: "]"))
+        return encoded
     }
 
     private func putFields(_ fields: [String: JSONValue], id: String) async throws -> Document {
@@ -352,6 +375,9 @@ actor DocumentStore<Value: Codable & Sendable> {
                   let base64 = sealed.sealed, let box = Data(base64Encoded: base64)
             else { throw NoDataError.corruptLog }
             let document = try cipher.openElement(box, id: id, revision: revision)
+            if let direct = try? JSONDirectDecoder.decode(Value.self, from: document) {
+                return direct
+            }
             do {
                 return try JSONDecoder().decode(Value.self, from: document)
             } catch {
@@ -362,7 +388,11 @@ actor DocumentStore<Value: Codable & Sendable> {
         }
         let change: TypedChange<Value>
         do {
-            change = try JSONDecoder().decode(TypedChange<Value>.self, from: element)
+            if let direct = try? JSONDirectDecoder.changes(Value.self, from: element), direct.count == 1 {
+                change = direct[0]
+            } else {
+                change = try JSONDecoder().decode(TypedChange<Value>.self, from: element)
+            }
         } catch {
             // Fallback when stored fields no longer decode directly as `Value`, matching the generic-fields path.
             let change = try JSONDecoder().decode(Change.self, from: element)
@@ -391,7 +421,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         return try await CandidateReads.collect(
             ids.compactMap { id in locations[id].map { (id: id, location: $0) } }, from: url,
             readRecord: { try Self.readStored(at: $0, from: $1) }
-        ) { entries, bytes, whole in
+        ) { entries, bytes, whole, _ in
             if whole {
                 return try Self.matchBatch(
                     Self.openPayload(bytes[0], cipher: cipher), entries: entries, collection: collection, predicate: filter
@@ -495,7 +525,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         guard indexes.contains(name) else { throw NoDataError.unknownIndex }
         try await buildIndexesIfNeeded()
         try await settle()
-        return try await values(of: indexes.ids(in: name, matching: key)) { _ in true }
+        return try await values(of: indexes.ids(in: name, matching: key, table: locations)) { _ in true }
     }
 
     func query(_ predicate: Predicate<Value>) async throws -> [(id: String, value: Value)] {
@@ -503,20 +533,83 @@ actor DocumentStore<Value: Codable & Sendable> {
         if indexes.covers(terms) {
             try await buildIndexesIfNeeded()
             try await settle()
-            if let candidates = indexes.candidates(for: terms) {
+            if let candidates = indexes.candidates(for: terms, table: locations) {
                 return try await values(of: Array(candidates)) { try predicate.evaluate($0) }
             }
         }
         return try await query { (try? predicate.evaluate($0)) ?? false }
     }
 
+    /// Builds from a full scan, retrying if a write lands during the scan so no write is missed.
     private func buildIndexesIfNeeded() async throws {
-        guard !indexes.isBuilt else { return }
-        let extract = indexes.extractor
-        let entries = try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
-        if !indexes.isBuilt, !commits.hasPending {
-            indexes.install(entries)
+        if let saved = savedIndexState {
+            savedIndexState = nil
+            if saved.revision == revision, !commits.hasPending, let contents = IndexSnapshot.load(
+                for: url, signature: indexes.signature, revision: saved.revision, length: saved.length, cipher: cipher
+            ) {
+                _ = indexes.install(keys: contents.keys, documents: contents.documents, table: locations)
+            }
         }
+        while !indexes.isBuilt {
+            try await settle()
+            let start = revision
+            let extract = indexes.extractor
+            let entries = try await Signposts.interval("Index build") {
+                try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
+            }
+            if !indexes.isBuilt, !commits.hasPending, revision == start {
+                indexes.install(entries, table: locations)
+            }
+        }
+    }
+
+    /// Unique indexes must exist before writes so each write can be checked.
+    func prepareForWrites() async throws {
+        if indexes.needsBuildBeforeWrites {
+            try await buildIndexesIfNeeded()
+        }
+    }
+
+    func query(
+        index name: String, range: IndexRange, descending: Bool, limit: Int?, offset: Int
+    ) async throws -> [(id: String, value: Value)] {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        let ids = try indexes.ids(
+            in: name, range: range, descending: descending, limit: limit.map { $0 + offset }, table: locations
+        )
+        .dropFirst(offset)
+        return try await CandidateReads.ordered(values(of: Array(ids)) { _ in true }, as: ids)
+    }
+
+    func count(index name: String, equals key: IndexKey?, range: IndexRange) async throws -> Int {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        if let key {
+            return try indexes.count(in: name, matching: key)
+        }
+        return try indexes.count(in: name, range: range)
+    }
+
+    func ids() async throws -> [String] {
+        try await settle()
+        return locations.keys.sorted()
+    }
+
+    func documents(ids: [String]) async throws -> [(id: String, value: Value)] {
+        try await settle()
+        return try await CandidateReads.ordered(values(of: ids) { _ in true }, as: ids)
+    }
+
+    func search(index name: String, words: [IndexKey], prefix: Bool) async throws -> [(id: String, value: Value)] {
+        guard indexes.contains(name) else { throw NoDataError.unknownIndex }
+        try await buildIndexesIfNeeded()
+        try await settle()
+        return try await values(
+            of: indexes.ids(in: name, allOf: words, lastIsPrefix: prefix, table: locations)
+        ) { _ in true }
     }
 
     func allDocuments() async throws -> [Document] {
@@ -696,6 +789,19 @@ actor DocumentStore<Value: Codable & Sendable> {
     }
 
     func compact(through acknowledgedRevision: UInt64) async throws {
+        try await Signposts.interval("Compact") { try await compactJournal(through: acknowledgedRevision) }
+    }
+
+    /// Compacts when the journal is large and mostly overwritten or deleted documents.
+    func compactIfWasteful(_ policy: NoDataCompaction) async throws {
+        guard case let .automatic(ratio, minimum) = policy, !observers.hasSubscribers, !commits.hasPending,
+              let length = try? handle.seekToEnd(), length >= minimum,
+              Double(length - min(length, locations.liveBytes)) > Double(length) * ratio
+        else { return }
+        try await compact(through: revision)
+    }
+
+    private func compactJournal(through acknowledgedRevision: UInt64) async throws {
         try await settle()
         guard acknowledgedRevision == revision else { throw NoDataError.unacknowledgedChanges }
         guard !observers.hasSubscribers else { throw NoDataError.compactionBlocked }
@@ -706,7 +812,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         }
 
         let pending = try JournalReplacement.prepare(for: url, protection: protection)
-        var compactedLocations: [String: RecordLocation] = [:]
+        var compactedLocations: DocumentTable = [:]
         var offset: UInt64 = 0
         var directorySynced = true
         do {
@@ -741,7 +847,7 @@ actor DocumentStore<Value: Codable & Sendable> {
             let replacement = try JournalReplacement.commit(pending, replacing: url, failure: failure)
             try? handle.close()
             handle = replacement.handle
-            locations = compactedLocations
+            locations.relocate(to: compactedLocations)
             cachedBatch = nil
             cachedPlaintext = nil
             historyFloor = revision
@@ -1039,6 +1145,9 @@ actor DocumentStore<Value: Codable & Sendable> {
     }
 
     private static func decodeTypedChanges(_ data: Data) throws -> [TypedChange<Value>] {
+        if let direct = try? JSONDirectDecoder.changes(Value.self, from: data) {
+            return direct
+        }
         let decoder = JSONDecoder()
         if let change = try? decoder.decode(TypedChange<Value>.self, from: data) {
             return [change]
@@ -1114,7 +1223,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         } else {
             nil
         }
-        let pendingIndex = indexes.updates(ids: [id], values: [observedValue])
+        let pendingIndex = try indexes.updates(ids: [id], values: [observedValue], table: locations)
         let (offset, length, end) = try append(Self.sealPayload(JSONEncoder().encode(change), cipher: cipher))
         let location = fields == nil
             ? nil : RecordLocation(offset: offset, length: length, position: 0, revision: change.revision)
@@ -1143,7 +1252,7 @@ actor DocumentStore<Value: Codable & Sendable> {
         } else {
             []
         }
-        let pendingIndex = indexes.updates(ids: decoded.map(\.id), values: decoded.map(\.value))
+        let pendingIndex = try indexes.updates(ids: decoded.map(\.id), values: decoded.map(\.value), table: locations)
         let encoded = try Self.sealPayload(JSONEncoder().encode(changes), cipher: cipher)
         let (offset, length, end) = try append(encoded)
         let spans = ElementSpan.list(in: encoded, ranges: Self.elementRanges(encoded), count: changes.count)

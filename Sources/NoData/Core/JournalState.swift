@@ -1,5 +1,5 @@
 struct JournalState {
-    var locations: [String: RecordLocation] = [:]
+    var locations: DocumentTable = [:]
     var revision: UInt64 = 0
     var historyFloor: UInt64 = 0
 }
