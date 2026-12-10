@@ -6,9 +6,9 @@ import PackageDescription
 let package = Package(
     name: "NoData",
     platforms: [
-        .macOS(.v13),
-        .iOS(.v16),
-        .watchOS(.v9),
+        .macOS(.v14),
+        .iOS(.v17),
+        .watchOS(.v10),
     ],
     products: [
         // Products define the executables and libraries a package produces, making them visible to other packages.
@@ -33,6 +33,15 @@ let package = Package(
         .testTarget(
             name: "NoDataTests",
             dependencies: ["NoData"],
+            swiftSettings: [
+                .enableUpcomingFeature("ApproachableConcurrency"),
+            ],
+        ),
+        // Child process for crash tests; not a product, so clients never build it.
+        .executableTarget(
+            name: "NoDataCrashWriter",
+            dependencies: ["NoData"],
+            path: "Tests/NoDataCrashWriter",
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency"),
             ],

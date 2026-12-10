@@ -3,18 +3,25 @@ import Foundation
 public actor NoData<Value: Codable & Sendable> {
     private let backend: NoDataBackend<Value>
 
-    public init(_ engine: NoDataEngine = .json, at url: URL? = nil, maximumLiveDocuments: Int? = nil) throws {
+    /// `fileProtection` applies on iOS and watchOS; it is ignored on macOS.
+    public init(
+        _ engine: NoDataEngine = .json, at url: URL? = nil, maximumLiveDocuments: Int? = nil,
+        indexes: [NoDataIndex<Value>] = [], encryption: NoDataEncryption? = nil,
+        fileProtection: FileProtectionType? = nil
+    ) throws {
         if let maximumLiveDocuments, maximumLiveDocuments < 1 {
             throw NoDataError.invalidCapacity
         }
         switch engine {
         case .json:
             backend = try .json(DocumentStore(
-                at: url ?? DocumentStore<Value>.defaultURL, maximumLiveDocuments: maximumLiveDocuments
+                at: url ?? DocumentStore<Value>.defaultURL, maximumLiveDocuments: maximumLiveDocuments,
+                indexes: indexes, encryption: encryption, protection: fileProtection
             ))
         case .protobuf:
             backend = try .protobuf(ProtobufDocumentStore(
-                at: url ?? ProtobufDocumentStore<Value>.defaultURL, maximumLiveDocuments: maximumLiveDocuments
+                at: url ?? ProtobufDocumentStore<Value>.defaultURL, maximumLiveDocuments: maximumLiveDocuments,
+                indexes: indexes, encryption: encryption, protection: fileProtection
             ))
         }
     }
@@ -22,11 +29,8 @@ public actor NoData<Value: Codable & Sendable> {
     @discardableResult
     public func put(_ value: Value, id: String) async throws -> WriteReceipt {
         switch backend {
-        case let .json(store):
-            let document = try await store.put(value, id: id)
-            return WriteReceipt(id: document.id, revision: document.revision)
-        case let .protobuf(store):
-            return try await store.put(value, id: id)
+        case let .json(store): try await store.put(value, id: id)
+        case let .protobuf(store): try await store.put(value, id: id)
         }
     }
 
@@ -86,15 +90,18 @@ public actor NoData<Value: Codable & Sendable> {
         }
     }
 
-    public static func restore(from backup: URL, engine: NoDataEngine = .json, at destination: URL? = nil) throws {
+    public static func restore(
+        from backup: URL, engine: NoDataEngine = .json, at destination: URL? = nil,
+        encryption: NoDataEncryption? = nil, fileProtection: FileProtectionType? = nil
+    ) throws {
         let path: URL = switch engine {
         case .json: destination ?? DocumentStore<Value>.defaultURL
         case .protobuf: destination ?? ProtobufDocumentStore<Value>.defaultURL
         }
-        try JournalBackup.restore(from: backup, to: path) { temporary in
+        try JournalBackup.restore(from: backup, to: path, protection: fileProtection) { temporary in
             switch engine {
-            case .json: _ = try DocumentStore<Value>(at: temporary)
-            case .protobuf: _ = try ProtobufDocumentStore<Value>(at: temporary)
+            case .json: _ = try DocumentStore<Value>(at: temporary, hintThreshold: nil, encryption: encryption)
+            case .protobuf: _ = try ProtobufDocumentStore<Value>(at: temporary, hintThreshold: nil, encryption: encryption)
             }
         }
     }
@@ -106,10 +113,31 @@ public actor NoData<Value: Codable & Sendable> {
         }
     }
 
+    /// Returns documents whose declared index key equals `key`, in ID order.
+    /// The first call builds the index with one full scan; later writes keep it current.
+    public func query(
+        index name: String, equals key: some Hashable & Sendable
+    ) async throws -> [(id: String, value: Value)] {
+        let matches = switch backend {
+        case let .json(store): try await store.query(index: name, equals: IndexKey(key))
+        case let .protobuf(store): try await store.query(index: name, equals: IndexKey(key))
+        }
+        return matches.sorted { $0.id < $1.id }
+    }
+
     public func query(where predicate: @escaping @Sendable (Value) -> Bool) async throws -> [(id: String, value: Value)] {
         switch backend {
         case let .json(store): try await store.query(where: predicate)
         case let .protobuf(store): try await store.query(where: predicate)
+        }
+    }
+
+    /// Uses a key-path index when the predicate's top-level `&&` chain has `property == constant`
+    /// or `array.contains(constant)` on an indexed property; otherwise scans every document.
+    public func query(_ predicate: Predicate<Value>) async throws -> [(id: String, value: Value)] {
+        switch backend {
+        case let .json(store): try await store.query(predicate)
+        case let .protobuf(store): try await store.query(predicate)
         }
     }
 
@@ -162,6 +190,43 @@ public actor NoData<Value: Codable & Sendable> {
         case let .json(store): try await store.deleteAll()
         case let .protobuf(store): try await store.deleteAll()
         }
+    }
+
+    /// Commits every put and delete in `body` as one journal record, or none if `body` throws.
+    @discardableResult
+    public func transaction(
+        _ body: @Sendable (inout NoDataTransaction<Value>) throws -> Void
+    ) async throws -> [WriteReceipt] {
+        switch backend {
+        case let .json(store): try await store.transaction(body)
+        case let .protobuf(store): try await store.transaction(body)
+        }
+    }
+
+    public func revision(of id: String) async -> UInt64? {
+        switch backend {
+        case let .json(store): await store.revision(of: id)
+        case let .protobuf(store): await store.revision(of: id)
+        }
+    }
+
+    /// Writes only if the document is still at `expected`; `0` requires the document to be absent.
+    @discardableResult
+    public func put(_ value: Value, id: String, ifRevision expected: UInt64) async throws -> WriteReceipt {
+        let receipts = try await transaction { transaction in
+            try transaction.expect(id: id, revision: expected)
+            try transaction.put(value, id: id)
+        }
+        return receipts[0]
+    }
+
+    @discardableResult
+    public func delete(id: String, ifRevision expected: UInt64) async throws -> Bool {
+        let receipts = try await transaction { transaction in
+            try transaction.expect(id: id, revision: expected)
+            try transaction.delete(id: id)
+        }
+        return !receipts.isEmpty
     }
 
     public func changes(after revision: UInt64, limit: Int = 256) async throws -> [NoDataChange<Value>] {

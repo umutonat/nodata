@@ -16,6 +16,28 @@ struct ProtobufValueCodecTests {
         #expect(try ProtobufValueCodec.decode(data) == fields)
     }
 
+    @Test func wireDecoderMatchesGeneratedMessages() throws {
+        var value = Nodata_Storage_Value()
+        value.stringValue = "first"
+        var unknown = Data([0xF8, 0x01, 0x07]) // field 31 varint, unknown to the schema
+        unknown.append(contentsOf: [0x08, 0x01]) // is_null = true after string: oneof keeps the last
+        var object = Nodata_Storage_Object()
+        object.fields = try ["later": value.serializedData() + unknown, "text": value.serializedData()]
+        let data = try object.serializedData()
+        #expect(try ProtobufValueCodec.decode(data) == ["later": .null, "text": .string("first")])
+        let generated = try Nodata_Storage_Object(serializedBytes: data)
+        #expect(try Set(generated.fields.keys) == Set(ProtobufValueCodec.decode(data).keys))
+
+        for corrupt in [Data([0x0A]), Data([0x0A, 0x05, 0x0A]), Data([0x0A, 0x02, 0x12, 0x00]), Data([0x07])] {
+            #expect(throws: NoDataError.corruptLog) { try ProtobufValueCodec.decode(corrupt) }
+        }
+        var invalidUTF8 = Nodata_Storage_Value()
+        invalidUTF8.arrayValue = Data([0x0A, 0x03, 0x32, 0x01, 0xFF])
+        let invalid = try Nodata_Storage_Object.with { $0.fields = try ["bad": invalidUTF8.serializedData()] }
+            .serializedData()
+        #expect(throws: NoDataError.corruptLog) { try ProtobufValueCodec.decode(invalid) }
+    }
+
     @Test func directlyEncodesNestedSwiftStructs() throws {
         let value = Note(
             title: "Direct", tags: ["swift", "local"],

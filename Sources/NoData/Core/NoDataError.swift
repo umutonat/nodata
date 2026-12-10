@@ -19,6 +19,13 @@ public enum NoDataError: Error, Equatable, LocalizedError {
     case compactionBlocked
     case corruptLog
     case revisionExhausted
+    case revisionConflict
+    case invalidIndex
+    case unknownIndex
+    case invalidEncryptionKey
+    case encryptionMismatch
+    case decryptionFailed
+    case rollbackFailed
 
     public var errorDescription: String? {
         switch self {
@@ -40,6 +47,13 @@ public enum NoDataError: Error, Equatable, LocalizedError {
         case .compactionBlocked: "Stop live observers before compacting their history."
         case .corruptLog: "Database log contains a corrupt record."
         case .revisionExhausted: "Database revision counter is exhausted."
+        case .revisionConflict: "Document changed since the expected revision."
+        case .invalidIndex: "Index names must be unique and non-empty."
+        case .unknownIndex: "No index with this name was declared."
+        case .invalidEncryptionKey: "Encryption keys must be 256-bit with a unique key ID."
+        case .encryptionMismatch: "Database encryption does not match the configured key."
+        case .decryptionFailed: "Record could not be decrypted or authenticated."
+        case .rollbackFailed: "A failed write could not be rolled back; its outcome is known only after reopening."
         }
     }
 }

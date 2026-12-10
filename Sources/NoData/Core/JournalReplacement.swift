@@ -2,12 +2,21 @@ import Darwin
 import Foundation
 
 enum JournalReplacement {
-    static func prepare(for url: URL) throws -> (url: URL, handle: FileHandle) {
+    static func prepare(
+        for url: URL, protection: FileProtectionType? = nil
+    ) throws -> (url: URL, handle: FileHandle) {
         let temporary = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let descriptor = Darwin.open(temporary.path, O_RDWR | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR))
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        return (temporary, FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+        let pending = (url: temporary, handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+        do {
+            try FileProtection.apply(protection, to: temporary)
+        } catch {
+            discard(pending)
+            throw error
+        }
+        return pending
     }
 
     static func commit(
@@ -43,5 +52,15 @@ enum JournalReplacement {
     static func discard(_ pending: (url: URL, handle: FileHandle)) {
         try? pending.handle.close()
         try? FileManager.default.removeItem(at: pending.url)
+    }
+
+    /// Deletes temp files a killed process left for `url` or its hint; call only while holding the writer lock.
+    static func removeAbandoned(for url: URL) {
+        let directory = url.deletingLastPathComponent()
+        let prefix = ".\(url.lastPathComponent)."
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasPrefix(prefix) && (name.hasSuffix(".tmp") || name.hasSuffix(".tmp.lock")) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 }

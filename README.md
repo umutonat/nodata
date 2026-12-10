@@ -1,6 +1,6 @@
 # NoData
 
-NoData is a Swift-only local document database for iOS 16+, watchOS 9+, and macOS 13+. Define a `Codable & Sendable` struct, choose a storage engine, and use the same typed API on each platform. No SQL engine or backend is required.
+NoData is a Swift-only local document database for iOS 17+, watchOS 10+, and macOS 14+. Define a `Codable & Sendable` struct, choose a storage engine, and use the same typed API on each platform. No SQL engine or backend is required.
 
 ## Add the package
 
@@ -36,6 +36,7 @@ let removed = try await store.delete(ids: ["note-1", "note-2"])
 | `put(_:id:)` | Upsert one document; returns its ID and local revision. |
 | `insert(_:)` | Insert an array of `(id, value)` pairs; rejects existing or duplicate IDs. |
 | `get(id:)`, `all()` | Fetch one document or all documents as typed values. Missing IDs return `nil`. |
+| `query(_:)` | Run a `#Predicate`; uses a matching key-path index when possible, otherwise scans. Returns `(id, value)` pairs in ID order. |
 | `query(where:)` | Decode a full scan in bounded parallel batches; return matching `(id, value)` pairs in ID order. |
 | `forEach(where:visit:)` | Process matches without retaining a result array. |
 | `update(id:mutate:)`, `update(ids:mutate:)` | Mutate one or several typed values; batch updates validate before writing. |
@@ -43,11 +44,78 @@ let removed = try await store.delete(ids: ["note-1", "note-2"])
 | `changes(after:limit:)`, `forEachChange(after:visit:)` | Read typed changes by local revision; `value == nil` means deleted. Pages default to 256 changes; the visitor streams without accumulating a page. |
 | `observe()` | Receive committed typed changes as a live `AsyncThrowingStream`. |
 | `observe(after:)` | Atomically replay up to 256 pending revisions, then continue with live changes. |
+| `transaction(_:)` | Commit several puts and deletes as one record, or none if the closure throws. |
+| `put(_:id:ifRevision:)`, `delete(id:ifRevision:)` | Write only if the document is still at the expected revision; `0` means it must not exist. |
+| `revision(of:)` | Return a document's current revision, or `nil` if it does not exist. |
+| `query(index:equals:)` | Look up documents through a declared index; returns `(id, value)` pairs in ID order. |
 | `compact(through:)` | Replace acknowledged history with a snapshot of live documents. |
 | `backup(to:)` | Copy and validate a committed snapshot without overwriting an existing backup. |
-| `NoData<T>.restore(from:engine:at:)` | Validate and replace a closed database file from a backup. |
+| `NoData<T>.restore(from:engine:at:encryption:fileProtection:)` | Validate and replace a closed database file from a backup. |
 
 Revisions are local ordering markers, not globally unique sync versions. Backend synchronization is not implemented.
+
+## Transactions and conditional writes
+
+A transaction buffers puts and deletes, then commits them as one checksummed record: after a crash, either all of them are visible or none are. Reads inside the closure see the transaction's own pending writes.
+
+```swift
+try await store.transaction { transaction in
+    guard var note = try transaction.get(id: "note-1") else { return }
+    note.title = "Moved"
+    try transaction.put(note, id: "note-1")
+    try transaction.delete(id: "note-2")
+}
+```
+
+The closure is synchronous and cannot `await`, so no other write can interleave with it. If it throws, nothing is written. Call `transaction.expect(id:revision:)` inside it to abort with `NoDataError.revisionConflict` when a document changed since you last read it.
+
+For a single document, `put(_:id:ifRevision:)` and `delete(id:ifRevision:)` do the same check:
+
+```swift
+let revision = await store.revision(of: "note-1") ?? 0
+try await store.put(updated, id: "note-1", ifRevision: revision)
+```
+
+A revision of `0` means the document must not exist yet. Transactions cover one store; there are no transactions across Swift types or files.
+
+## Indexes
+
+Declare key-path indexes when creating the store, then query with `#Predicate`. NoData picks a matching index automatically:
+
+```swift
+let store = try NoData<Note>(indexes: [NoDataIndex(\Note.title), .elements(\Note.tags)])
+let tagged = try await store.query(#Predicate { $0.tags.contains("swift") && $0.title != "Draft" })
+```
+
+An index is used when the predicate's top-level `&&` chain contains `property == value` or `array.contains(value)` on an indexed key path, including nested paths such as `\.metadata.region`. NoData then evaluates the whole predicate on just those candidates. Anything else, such as `||`, `!=`, ranges, or string matching, still returns correct results through a full scan. `.elements` indexes each element of an array. Index values must be `Hashable`, and the value in the predicate must have the same type as the property.
+
+Indexes can also be declared with a name and closure, then queried by name:
+
+```swift
+let store = try NoData<Note>(indexes: [NoDataIndex("title") { $0.title }])
+let notes = try await store.query(index: "title", equals: "Ideas")
+```
+
+Closure indexes are not used by `#Predicate` queries. Index names must be unique (`NoDataError.invalidIndex`), and querying an undeclared name throws `NoDataError.unknownIndex`. Indexes support equality lookups only.
+
+The first indexed query builds the indexes with one full scan; after that, every committed write keeps them current, and a failed write leaves them unchanged. When the store closes, built indexes are saved to a `.index` file next to the database and loaded on the next open, so they do not need rebuilding. A saved index is used only if it exactly matches the database file and the declared indexes; otherwise it is ignored and rebuilt. Index values of type `String`, `Int`, `Int64`, `UInt64`, `Bool`, `Double`, or `UUID` can be saved; indexes with other value types are rebuilt after each open. Index key closures must be deterministic. Once an index is built, each write also computes the new document's keys, which adds a little time per write.
+
+## Encryption and file protection
+
+Pass a 256-bit key to encrypt every record and the index cache file with AES-256-GCM:
+
+```swift
+let key = SymmetricKey(size: .bits256) // Store this in the Keychain; NoData never stores keys.
+let store = try NoData<Note>(encryption: NoDataEncryption(key: key), fileProtection: .complete)
+```
+
+- Each document is encrypted separately, so reading one document decrypts only that document. IDs and revisions stay unencrypted so the store can index and replay without the key; document contents do not.
+- Encryption also detects tampering: a modified record, or a document copied to another ID, revision, or store, throws `NoDataError.decryptionFailed`, as does a wrong key.
+- Opening an encrypted file without encryption configured, or a plain file with it, throws `NoDataError.encryptionMismatch`. Existing data is not converted: to encrypt an existing store, read its documents and write them into a new encrypted store.
+- Backups stay encrypted with the store's key, and `restore` needs the same key.
+- To rotate keys, open the store with `NoDataEncryption(key: newKey, keyID: 2, previousKeys: [1: oldKey])`. New writes use the new key, and the next `compact(through:)` rewrites everything with it, after which the old key is no longer needed.
+- AES-256 is considered safe against quantum computers. Each record stores its algorithm and key IDs, so the format can adopt new algorithms later.
+- `fileProtection` applies OS data protection to the database, index cache, and backup files on iOS and watchOS. It has no effect on macOS. With `.complete`, the store cannot be read or written while the device is locked.
 
 ## Read change pages
 
@@ -117,14 +185,22 @@ Omit `at:` to restore to that type's default path. Match `engine:` to the backup
 
 `NoDataError.durabilityUncertain` means a backup, restore, or compaction may already have completed its file replacement, but the parent directory could not be synchronized. Do not assume the operation rolled back or blindly retry it; inspect the resulting file and reopen it to determine the state. File and directory synchronization improve crash durability but cannot promise survival of every power loss or storage failure.
 
+## Crash safety
+
+A write returns only after its record is synchronized to disk. Writes that arrive together share one disk sync (group commit), so many concurrent writers are faster than one sync each; a single writer is unaffected. Reads, counts, and change feeds wait for pending syncs, so they never show a write that could still be lost. If a shared sync fails, every write in that group throws and is rolled back.
+
+If the app crashes or is killed, reopening keeps every write that had returned and discards writes that had not. An opt-in test verifies this by killing a writer process, including during concurrent writes, at random points; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+If a failed write cannot be undone, it throws `NoDataError.rollbackFailed`. The store then rejects further writes until it is reopened, and reopening discards the partial write.
+
 ## Storage and limits
 
 - Each Swift type gets an Application Support directory under `NoData/<encoded type>/`. JSON uses `store.ndjson`; protobuf uses `store.pbdb`. Pass `at: URL` to choose a file yourself. Renaming or moving a Swift type changes its storage identity, even with an explicit file URL. Plan a caller-managed migration while the old type remains available: read its documents and write the new type into a separate store. Backup/restore does not rename a stored type.
 - Writes are actor-serialized and synchronized to disk. Opening a second writer for the same file throws `NoDataError.storeAlreadyOpen`; external programs that ignore advisory locks are not supported.
-- Document bodies load on demand, while an index of live IDs and recently decoded batches remain in memory. Opening replays the append-only log. Predicate queries decode independent batches in parallel (up to four workers on macOS/iOS, one on watchOS) but still scan every live document; there are no secondary indexes. `forEach(where:visit:)` remains a single-worker streaming scan. Acknowledged history can be compacted as described above.
+- Document bodies load on demand, while an index of live IDs and recently decoded batches remain in memory. Each document's location includes a checksum of its own bytes, so a point read loads, verifies, and (for encrypted stores) decrypts just that document instead of its whole batch. Opening loads a `.hint` cache of that index and replays only records written after it; a missing, damaged, or outdated hint is ignored and the whole log is replayed instead. Predicate queries decode independent batches in parallel (up to four workers on macOS/iOS, one on watchOS) but still scan every live document; use declared indexes for fast lookups. Indexed queries read only matching documents, in file order and in parallel. In memory, each live document costs about 150 bytes (IDs longer than 15 UTF-8 bytes add their own allocation), and about 80 more bytes for one declared index once built (measured with 200,000 documents; see below). `forEach(where:visit:)` remains a single-worker streaming scan. Acknowledged history can be compacted as described above.
 - To bound the live-ID index on memory-constrained devices, pass `maximumLiveDocuments:` when creating `NoData<T>`. It must be positive, and the limit is enforced on both writes and reopen, including compacted snapshots. The default is unlimited; a limit does not bound payload size or the result returned by `all()`.
-- Deletes leave revisioned tombstones. Protobuf `deleteAll()` may commit multiple bounded batches, so an I/O failure can leave a partial deletion; calling it again safely finishes the remainder. Each protobuf batch is limited to 16 MiB.
-- Each committed JSON record and protobuf frame includes a CRC32 checksum. Reopening discards an incomplete trailing write; a complete record with a bad checksum throws `NoDataError.corruptLog` rather than returning altered data. To recover, close every store using that file and restore a known-good backup at the same path. Do not remove a corrupt record by hand: later revisions and tombstones may depend on it. CRC32 detects accidental corruption, not malicious tampering.
+- Deletes leave revisioned tombstones. Protobuf `deleteAll()` may commit multiple bounded batches, so an I/O failure can leave a partial deletion; calling it again safely finishes the remainder. Each protobuf batch is limited to 16 MiB and each JSON record (one write or batch) to 1 GiB.
+- Each committed JSON record and protobuf frame includes a CRC32 checksum. Reopening discards an incomplete trailing write; a complete record with a bad checksum throws `NoDataError.corruptLog` rather than returning altered data. To recover, close every store using that file and restore a known-good backup at the same path. Do not remove a corrupt record by hand: later revisions and tombstones may depend on it. CRC32 detects accidental corruption; enable encryption to also detect tampering.
 
 ## License
 
@@ -142,20 +218,52 @@ NODATA_PROTOBUF_PERFORMANCE_TEST=1 swift test -c release --filter millionProtobu
 NODATA_QUERY_STORE="$PWD/.build/performance/<run-id>/store.ndjson" swift test -c release --filter existingStoreQueryBenchmark
 ```
 
-The benchmarks exercise the concrete stores directly, not the `NoData<T>` wrapper. JSON runs write a valid JSON array to `.build/performance/<run-id>/documents.json` and a `store.ndjson` database file; protobuf runs write `store.pbdb` under their own run directory. Both use the same deterministic `BenchmarkDocument` with nested `BenchmarkMetadata` and `BenchmarkDetails` structs, inserting in batches of 2,000. JSON fixture generation is timed separately from database insertion. Both runs report 1,000 point reads, a full predicate query through nested details, 1,000 field updates, 1,000 deletions, and reopening. The query-only command reuses a previously generated JSON database. Results are hardware- and build-configuration-dependent, with no time-based pass/fail threshold.
+Per-call costs through the public API are measured separately with `NODATA_OPERATION_BENCHMARK=1 swift test -c release --filter OperationBenchmarks`.
+
+The million-document benchmarks exercise the concrete stores directly, not the `NoData<T>` wrapper. JSON runs write a valid JSON array to `.build/performance/<run-id>/documents.json` and a `store.ndjson` database file; protobuf runs write `store.pbdb` under their own run directory. Both use the same deterministic `BenchmarkDocument` with nested `BenchmarkMetadata` and `BenchmarkDetails` structs, inserting in batches of 2,000, with one declared index on `number`. JSON fixture generation is timed separately from database insertion. Both runs report 1,000 point reads, a full predicate query through nested details, building the index, 1,000 indexed lookups, 1,000 field updates, 1,000 deletions, a full reopen without the `.hint` file, and a reopen with it. The query-only command reuses a previously generated JSON database. Results are hardware- and build-configuration-dependent, with no time-based pass/fail threshold.
 
 ### One million documents (release mode, checksummed records)
 
-Measured on October 2, 2026 with Apple Swift 6.4 on the same Apple Silicon machine. Each column is one run, rounded as shown; the values are not performance guarantees.
+Measured on December 9, 2026 with Apple Swift 6.4 on the same Apple Silicon machine. Each column is one run, rounded as shown; the values are not performance guarantees. Encryption was off.
 
 | Operation | JSON store | Protobuf store |
 | --- | ---: | ---: |
-| Batch insert (s) | 10.46 | 9.55 |
-| 1,000 point reads (s) | 0.119 | 0.014 |
-| Nested-field query (s) | 4.23 | 5.90 |
-| 1,000 updates (s) | 0.028 | 0.022 |
-| 1,000 deletes (s) | 0.00134 | 0.00041 |
-| Reopen (s) | 5.44 | 1.31 |
+| Batch insert (s) | 10.06 | 9.28 |
+| 1,000 point reads (s) | 0.0100 | 0.0097 |
+| Nested-field query, full scan (s) | 3.05 | 2.41 |
+| First indexed query, builds index (s) | 4.96 | 3.98 |
+| 1,000 indexed lookups (s) | 0.012 | 0.011 |
+| 1,000 updates (s) | 0.099 | 0.022 |
+| 1,000 deletes (s) | 0.0034 | 0.0021 |
+| Reopen, full replay (s) | 5.40 | 0.60 |
+| Reopen with `.hint` file (s) | 0.040 | 0.041 |
+| Reopen with saved index + first indexed query (s) | 1.17 | 1.14 |
 | Database log (MB) | 435.7 | 400.7 |
 
-Both runs used the same nested `BenchmarkDocument` with the default, unlimited live-document count. The JSON run also generated a separate 347 MB fixture in 5.93s; fixture generation is excluded. Compaction is not included in these timings. Parallel decoding speeds full predicate scans, but queries still inspect every live document. Protobuf reopens and reads faster; JSON completed this particular scan faster. Run artifacts are ignored by Git under `.build/performance/<run-id>`; remove old runs when no longer needed.
+Both runs used the default, unlimited live-document count. The JSON run also generated a separate 347 MB fixture in 5.53s; fixture generation is excluded. Compaction is not included in these timings. Updates and deletes ran after the index was built, so they include keeping it current. Closure queries still inspect every live document; indexed lookups and indexable `#Predicate` queries do not.
+
+### Single operations (release mode, 100,000 documents)
+
+Measured on December 9, 2026 through `NoData<T>`, one run per row, averaged over 1,000 calls. "Get" reads IDs in nearby order, so consecutive reads often share a cached batch; "random get" reads IDs in random order, so each read usually loads a different batch from disk.
+
+| Microseconds per call | Put | Get | Random get | Update | Delete |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JSON | 44 | 11 | 11 | 73 | 32 |
+| JSON, indexed | 60 | 11 | 11 | 89 | 41 |
+| JSON, encrypted | 64 | 13 | 13 | 86 | 38 |
+| Protobuf | 44 | 9 | 8 | 53 | 33 |
+| Protobuf, indexed | 55 | 8 | 8 | 70 | 38 |
+| Protobuf, encrypted | 44 | 11 | 10 | 56 | 32 |
+
+Each write waits for `fsync`, so put, update, and delete costs are dominated by the disk. These rows use one writer at a time. With 16 concurrent writers sharing syncs, throughput was about 32,000 puts per second on each engine, compared with about 20,000 when every write synced alone. Run artifacts are ignored by Git under `.build/performance/<run-id>`; remove old runs when no longer needed.
+
+An indexed query returning 5,000 of the 100,000 documents took 21 ms on JSON and 17 ms on protobuf, averaged over 10 queries.
+
+### Memory (release mode, 200,000 documents)
+
+Heap bytes held per live document after reopening, with short IDs; one engine at a time.
+
+| Bytes per document | JSON | Protobuf |
+| --- | ---: | ---: |
+| No index | 147 | 147 |
+| One built index | 228 | 228 |

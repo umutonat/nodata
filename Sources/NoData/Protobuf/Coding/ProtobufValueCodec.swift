@@ -9,8 +9,7 @@ enum ProtobufValueCodec {
     }
 
     static func decode(_ data: Data) throws -> [String: JSONValue] {
-        let object = try Nodata_Storage_Object(serializedBytes: data)
-        return try object.fields.mapValues { try decodeValue(Nodata_Storage_Value(serializedBytes: $0)) }
+        try ProtobufWireDecoder.object(data)
     }
 
     static func decode<Value: Decodable>(_ type: Value.Type, from data: Data) throws -> Value {
@@ -45,29 +44,5 @@ enum ProtobufValueCodec {
             encoded.objectValue = try encode(fields)
         }
         return encoded
-    }
-
-    private static func decodeValue(_ value: Nodata_Storage_Value) throws -> JSONValue {
-        switch value.kind {
-        case .isNull(true):
-            return .null
-        case let .boolValue(item):
-            return .bool(item)
-        case let .doubleValue(item):
-            return .number(item)
-        case let .int64Value(item):
-            return .integer(item)
-        case let .uint64Value(item):
-            return .unsignedInteger(item)
-        case let .stringValue(item):
-            return .string(item)
-        case let .arrayValue(data):
-            let array = try Nodata_Storage_Array(serializedBytes: data)
-            return try .array(array.values.map { try decodeValue(Nodata_Storage_Value(serializedBytes: $0)) })
-        case let .objectValue(data):
-            return try .object(decode(data))
-        case .none, .isNull(false):
-            throw NoDataError.corruptLog
-        }
     }
 }

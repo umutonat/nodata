@@ -20,9 +20,9 @@ struct ProtobufSingleValueDecodingContainer: SingleValueDecodingContainer {
 
     func decode(_ type: Double.Type) throws -> Double {
         switch value {
-        case let .number(item): return item
-        case let .integer(item): return Double(item)
-        case let .unsignedInteger(item): return Double(item)
+        case let .number(item): item
+        case let .integer(item): Double(item)
+        case let .unsignedInteger(item): Double(item)
         default: throw mismatch(type)
         }
     }

@@ -24,9 +24,13 @@ struct ProtobufPerformanceTests {
         let queryDuration: Duration
         let updateDuration: Duration
         let deleteDuration: Duration
+        let indexBuildDuration: Duration
+        let indexedDuration: Duration
 
         do {
-            let store = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL)
+            let store = try ProtobufDocumentStore<BenchmarkDocument>(
+                at: storeURL, indexes: [NoDataIndex("number") { $0.number }]
+            )
             let insertStart = clock.now
             for start in stride(from: 0, to: documentCount, by: batchSize) {
                 let entries = (start ..< min(start + batchSize, documentCount)).map { index in
@@ -50,6 +54,16 @@ struct ProtobufPerformanceTests {
             queryDuration = queryStart.duration(to: clock.now)
             #expect(matches.count == (documentCount + 59) / 60)
 
+            let buildStart = clock.now
+            _ = try await store.query(index: "number", equals: IndexKey(0))
+            indexBuildDuration = buildStart.duration(to: clock.now)
+            let indexedStart = clock.now
+            for number in 0 ..< sampleCount {
+                let found = try await store.query(index: "number", equals: IndexKey(number))
+                #expect(found.count == 1)
+            }
+            indexedDuration = indexedStart.duration(to: clock.now)
+
             let updateStart = clock.now
             let updated = try await store.update(ids: sampleIDs) { $0.category = "updated" }
             updateDuration = updateStart.duration(to: clock.now)
@@ -61,20 +75,45 @@ struct ProtobufPerformanceTests {
             #expect(deleted == sampleCount)
         }
 
-        let reopenStart = clock.now
-        let reopened = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL)
-        let reopenDuration = reopenStart.duration(to: clock.now)
-        let remaining = await reopened.count
-        #expect(remaining == documentCount - sampleCount)
-        if sampleCount < documentCount {
-            let survivor = try await reopened.get(id: String(sampleCount))
-            #expect(survivor == makeMessage(index: sampleCount, payload: payload))
+        try? fileManager.removeItem(at: JournalHint.url(for: storeURL))
+        let replayStart = clock.now
+        do {
+            let replayed = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL)
+            #expect(await replayed.count == documentCount - sampleCount)
         }
+        let replayDuration = replayStart.duration(to: clock.now)
+
+        let reopenDuration: Duration
+        do {
+            let reopenStart = clock.now
+            let reopened = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL)
+            reopenDuration = reopenStart.duration(to: clock.now)
+            let remaining = await reopened.count
+            #expect(remaining == documentCount - sampleCount)
+            if sampleCount < documentCount {
+                let survivor = try await reopened.get(id: String(sampleCount))
+                #expect(survivor == makeMessage(index: sampleCount, payload: payload))
+            }
+        }
+
+        let indexes = [NoDataIndex(\BenchmarkDocument.number)]
+        do {
+            let warm = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL, indexes: indexes)
+            _ = try await warm.query(#Predicate<BenchmarkDocument> { $0.number == sampleCount })
+        }
+        let savedStart = clock.now
+        let saved = try ProtobufDocumentStore<BenchmarkDocument>(at: storeURL, indexes: indexes)
+        let savedFound = try await saved.query(#Predicate<BenchmarkDocument> { $0.number == sampleCount })
+        let savedDuration = savedStart.duration(to: clock.now)
+        #expect(savedFound.count == 1)
 
         let logSize = try (fileManager.attributesOfItem(atPath: storeURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         print("NoData protobuf benchmark: \(documentCount) documents, binary log \(logSize) bytes")
         print("Batch insert: \(insertDuration); 1K reads: \(readDuration); query: \(queryDuration)")
-        print("1K updates: \(updateDuration); 1K deletes: \(deleteDuration); reopen: \(reopenDuration)")
+        print("1K updates: \(updateDuration); 1K deletes: \(deleteDuration)")
+        print("Full replay + hint write: \(replayDuration); hinted reopen: \(reopenDuration)")
+        print("Index build: \(indexBuildDuration); 1K indexed lookups: \(indexedDuration)")
+        print("Reopen with saved index + first indexed query: \(savedDuration)")
         print("Protobuf store: \(storeURL.path)")
     }
 
