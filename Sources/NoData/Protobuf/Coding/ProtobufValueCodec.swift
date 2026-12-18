@@ -3,6 +3,11 @@ import SwiftProtobuf
 
 enum ProtobufValueCodec {
     static func encode(_ fields: [String: JSONValue]) throws -> Data {
+        ProtobufWireEncoder.object(fields)
+    }
+
+    /// The previous encoder through generated messages, kept so tests can check the wire encoder against it.
+    static func encodeWithMessages(_ fields: [String: JSONValue]) throws -> Data {
         var object = Nodata_Storage_Object()
         object.fields = try fields.mapValues { try encodeValue($0).serializedData() }
         return try object.serializedData()

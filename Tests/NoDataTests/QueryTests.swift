@@ -62,6 +62,35 @@ struct QueryTests {
     }
 
     @Test(arguments: [NoDataEngine.json, .protobuf])
+    func orAndPrefixPredicatesUseIndexesAndMatchScans(_ engine: NoDataEngine) async throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = try NoData<Ticket>(engine, at: url, indexes: indexes + [NoDataIndex(\.project)])
+        _ = try await store.insert((0 ..< 300).map { (id: String(format: "%03d", $0), value: ticket($0)) })
+        _ = try await store.put(ticket(900, title: "user9z"), id: "odd")
+        let all = try await store.query { _ in true }
+
+        let either = try await store.query(#Predicate<Ticket> { $0.priority == 3 || $0.project == "p2" })
+        #expect(either.map(\.id) == all.filter { $0.value.priority == 3 || $0.value.project == "p2" }.map(\.id))
+
+        let nested = try await store.query(#Predicate<Ticket> {
+            ($0.priority < 2 || $0.priority > 37) && $0.project == "p1"
+        })
+        #expect(nested.map(\.id) == all.filter {
+            ($0.value.priority < 2 || $0.value.priority > 37) && $0.value.project == "p1"
+        }.map(\.id))
+
+        // One unindexed branch makes `||` unplannable; the scan fallback must still be exact.
+        let mixed = try await store.query(#Predicate<Ticket> { $0.priority == 3 || $0.title == "Ticket 7" })
+        #expect(mixed.map(\.id) == all.filter { $0.value.priority == 3 || $0.value.title == "Ticket 7" }.map(\.id))
+
+        let prefixed = try await store.query(#Predicate<Ticket> { $0.email.starts(with: "user1") })
+        #expect(prefixed.map(\.id) == all.filter { $0.value.email.hasPrefix("user1") }.map(\.id))
+        let none = try await store.query(#Predicate<Ticket> { $0.email.starts(with: "nobody") })
+        #expect(none.isEmpty)
+    }
+
+    @Test(arguments: [NoDataEngine.json, .protobuf])
     func compoundIndexesMatchEqualityAndRange(_ engine: NoDataEngine) async throws {
         let url = temporaryURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

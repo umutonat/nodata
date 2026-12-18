@@ -9,13 +9,19 @@ enum CandidateReads {
         32
     }
 
-    static var workerCount: Int {
+    /// One worker per performance core (at least four where available), so large Macs decode in parallel
+    /// without oversubscribing phones, whose efficiency cores make up most of their CPUs.
+    static let workerCount: Int = {
         #if os(watchOS)
-            1
+            return 1
         #else
-            min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
+            let active = max(1, ProcessInfo.processInfo.activeProcessorCount)
+            var performance: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            let found = sysctlbyname("hw.perflevel0.physicalcpu", &performance, &size, nil, 0) == 0
+            return min(active, max(4, found ? Int(performance) : 4), 16)
         #endif
-    }
+    }()
 
     /// Restores the order of `ids` to results that come back in ID order, dropping IDs that were not found.
     static func ordered<Value>(_ found: [(id: String, value: Value)], as ids: some Sequence<String>) -> [(id: String, value: Value)] {

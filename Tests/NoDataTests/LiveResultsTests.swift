@@ -14,6 +14,8 @@ struct LiveResultsTests {
         var iterator = store.results { $0.title.hasPrefix("keep") }.makeAsyncIterator()
         #expect(try await iterator.next()?.map(\.id) == ["a"])
 
+        // A write that never matches publishes nothing, so the next result reflects the following matching write.
+        _ = try await store.put(note("skip again"), id: "z")
         _ = try await store.put(note("keep too"), id: "c")
         #expect(try await iterator.next()?.map(\.id) == ["a", "c"])
         _ = try await store.update(id: "a") { $0.title = "skip now" }

@@ -65,6 +65,18 @@ struct ProtobufValueCodecTests {
         }
     }
 
+    @Test func wireEncodingMatchesFieldEncoding() throws {
+        let note = Note(title: "Saved", tags: ["ios", "é"], counters: ["a": -5], unsignedCounters: ["b": UInt64.max])
+        let fixture = ProtobufCodecFixture(
+            data: Data([0, 1, 254]), date: Date(timeIntervalSinceReferenceDate: 12345.5), note: note, absent: nil
+        )
+        let nested: [String: [Int?]] = ["xs": [1, nil, 3], "empty": []]
+        #expect(try ProtobufValueCodec.decode(ProtobufValueEncoder.encodeWire(note)) == ProtobufValueEncoder.encode(note))
+        #expect(try ProtobufValueCodec.decode(ProtobufValueEncoder.encodeWire(fixture)) == ProtobufValueEncoder.encode(fixture))
+        #expect(try ProtobufValueCodec.decode(ProtobufValueEncoder.encodeWire(nested)) == ProtobufValueEncoder.encode(nested))
+        #expect(try ProtobufValueCodec.decode(ProtobufCodecFixture.self, from: ProtobufValueEncoder.encodeWire(fixture)) == fixture)
+    }
+
     @Test func directlyEncodesNestedSwiftStructs() throws {
         let value = Note(
             title: "Direct", tags: ["swift", "local"],

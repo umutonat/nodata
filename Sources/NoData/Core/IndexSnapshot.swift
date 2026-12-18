@@ -27,15 +27,19 @@ enum IndexSnapshot {
         append64(length, to: &body)
         append32(UInt32(contents.keys.count), to: &body)
         for key in contents.keys {
-            guard let encoded = try? key.encoded() else {
+            let lengthAt = body.count
+            append32(0, to: &body)
+            guard (try? key.encode(into: &body)) != nil else {
                 remove(for: journal)
                 return
             }
-            append(encoded, to: &body)
+            let length = UInt32(body.count - lengthAt - 4).littleEndian
+            withUnsafeBytes(of: length) { body.replaceSubrange(lengthAt ..< lengthAt + 4, with: $0) }
         }
         append32(UInt32(contents.documents.count), to: &body)
         for document in contents.documents {
-            append(Data(document.id.utf8), to: &body)
+            append32(UInt32(document.id.utf8.count), to: &body)
+            body.append(contentsOf: document.id.utf8)
             append32(UInt32(document.codes.count), to: &body)
             for code in document.codes {
                 append32(UInt32(bitPattern: code), to: &body)
@@ -71,46 +75,33 @@ enum IndexSnapshot {
     private static func parse(
         _ raw: UnsafeRawBufferPointer, signature: String, revision: UInt64, length: UInt64
     ) -> Contents? {
-        var cursor = 0
-        func integer64() -> UInt64? {
-            guard raw.count - cursor >= 8 else { return nil }
-            defer { cursor += 8 }
-            return UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt64.self))
-        }
-        func integer32() -> UInt32? {
-            guard raw.count - cursor >= 4 else { return nil }
-            defer { cursor += 4 }
-            return UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
-        }
+        var reader = BinaryReader(raw)
         func bytes() -> UnsafeRawBufferPointer? {
-            guard let count = integer32(), Int(count) <= raw.count - cursor else { return nil }
-            defer { cursor += Int(count) }
-            return UnsafeRawBufferPointer(rebasing: raw[cursor ..< cursor + Int(count)])
+            reader.uint32().flatMap { reader.bytes(count: Int($0)) }
         }
         guard let storedSignature = bytes(), storedSignature.elementsEqual(signature.utf8),
-              integer64() == revision, integer64() == length, let keyCount = integer32(),
+              reader.uint64() == revision, reader.uint64() == length, let keyCount = reader.uint32(),
               Int(keyCount) <= raw.count / 4
         else { return nil }
         var keys: [IndexKey] = []
         keys.reserveCapacity(Int(keyCount))
         for _ in 0 ..< keyCount {
-            guard let encoded = bytes(), let key = try? IndexKey(encoded: Data(encoded)) else { return nil }
+            guard let encoded = bytes(), let key = try? IndexKey(encoded: encoded) else { return nil }
             keys.append(key)
         }
-        guard let documentCount = integer32(), Int(documentCount) <= raw.count / 8 else { return nil }
+        guard let documentCount = reader.uint32(), Int(documentCount) <= raw.count / 8 else { return nil }
         var documents: [(id: String, codes: [Int32])] = []
         documents.reserveCapacity(Int(documentCount))
         for _ in 0 ..< documentCount {
-            guard let id = bytes(), let codeCount = integer32(), Int(codeCount) <= (raw.count - cursor) / 4 else {
-                return nil
-            }
+            guard let id = bytes(), let codeCount = reader.uint32(),
+                  let codeBytes = reader.bytes(count: Int(codeCount) * 4)
+            else { return nil }
             let codes = (0 ..< Int(codeCount)).map { index in
-                Int32(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: cursor + index * 4, as: UInt32.self)))
+                Int32(bitPattern: UInt32(littleEndian: codeBytes.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)))
             }
-            cursor += Int(codeCount) * 4
             documents.append((id: String(decoding: id, as: UTF8.self), codes: codes))
         }
-        return cursor == raw.count ? (keys: keys, documents: documents) : nil
+        return reader.isAtEnd ? (keys: keys, documents: documents) : nil
     }
 
     private static func append64(_ value: UInt64, to bytes: inout [UInt8]) {

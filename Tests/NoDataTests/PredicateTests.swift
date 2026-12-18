@@ -41,10 +41,15 @@ struct PredicateTests {
     }
 
     @Test func plannerReadsOnlyIndexableTerms() {
-        let terms = PredicatePlanner.terms(in: #Predicate<Note> { $0.title == "a" && $0.tags.contains("b") })
-        #expect(terms.map(\.path) == [IndexPath(\Note.title, elements: false), IndexPath(\Note.tags, elements: true)])
-        #expect(PredicatePlanner.terms(in: #Predicate<Note> { $0.title == "a" || $0.title == "b" }).isEmpty)
-        #expect(PredicatePlanner.terms(in: #Predicate<Note> { $0.title != "a" }).isEmpty)
+        let both = PredicatePlanner.plan(for: #Predicate<Note> { $0.title == "a" && $0.tags.contains("b") })
+        #expect(both?.terms.map(\.path) == [IndexPath(\Note.title, elements: false), IndexPath(\Note.tags, elements: true)])
+        let either = PredicatePlanner.plan(for: #Predicate<Note> { $0.title == "a" || $0.title == "b" })
+        guard case .any? = either else {
+            Issue.record("expected a union plan")
+            return
+        }
+        #expect(PredicatePlanner.plan(for: #Predicate<Note> { $0.title == "a" || $0.title != "b" }) == nil)
+        #expect(PredicatePlanner.plan(for: #Predicate<Note> { $0.title != "a" }) == nil)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["NODATA_OPERATION_BENCHMARK"] != nil))

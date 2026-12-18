@@ -43,8 +43,25 @@ struct JSONDirectKeyedContainer<Key: CodingKey>: KeyedDecodingContainerProtocol 
         try JSONScanner.isNull(buffer, value(forKey: key))
     }
 
+    // Scalar requirements read in place; the generic path below builds a coding path only for nested values.
+    func decode(_: String.Type, forKey key: Key) throws -> String { try JSONScanner.string(buffer, value(forKey: key)) }
+    func decode(_: Bool.Type, forKey key: Key) throws -> Bool { try JSONScanner.bool(buffer, value(forKey: key)) }
+    func decode(_: Double.Type, forKey key: Key) throws -> Double { try JSONScanner.double(buffer, value(forKey: key)) }
+    func decode(_: Float.Type, forKey key: Key) throws -> Float { try JSONScanner.float(buffer, value(forKey: key)) }
+    func decode(_: Int.Type, forKey key: Key) throws -> Int { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: Int8.Type, forKey key: Key) throws -> Int8 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: Int16.Type, forKey key: Key) throws -> Int16 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: Int32.Type, forKey key: Key) throws -> Int32 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: Int64.Type, forKey key: Key) throws -> Int64 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: UInt.Type, forKey key: Key) throws -> UInt { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: UInt8.Type, forKey key: Key) throws -> UInt8 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: UInt16.Type, forKey key: Key) throws -> UInt16 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: UInt32.Type, forKey key: Key) throws -> UInt32 { try JSONScanner.integer(buffer, value(forKey: key)) }
+    func decode(_: UInt64.Type, forKey key: Key) throws -> UInt64 { try JSONScanner.integer(buffer, value(forKey: key)) }
+
     func decode<Value: Decodable>(_: Value.Type, forKey key: Key) throws -> Value {
-        try JSONDirectDecoder.decode(Value.self, document: document, range: value(forKey: key), codingPath: codingPath + [key])
+        let path = codingPath
+        return try JSONDirectDecoder.decode(Value.self, document: document, range: value(forKey: key), codingPath: path + [key])
     }
 
     func nestedContainer<NestedKey: CodingKey>(

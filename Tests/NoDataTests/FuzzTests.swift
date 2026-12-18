@@ -22,6 +22,38 @@ struct FuzzTests {
         }
     }
 
+    /// The wire encoder's bytes must parse with the generated messages to the same values.
+    @Test func protobufWireEncoderMatchesGeneratedMessages() throws {
+        var random = SplitMix(seed: 0xE4C0)
+        func viaMessages(_ data: Data) throws -> [String: JSONValue] {
+            try Nodata_Storage_Object(serializedBytes: data).fields.mapValues { try value(Nodata_Storage_Value(serializedBytes: $0)) }
+        }
+        func value(_ message: Nodata_Storage_Value) throws -> JSONValue {
+            switch message.kind {
+            case .isNull(true): .null
+            case let .boolValue(item): .bool(item)
+            case let .doubleValue(item): .number(item)
+            case let .int64Value(item): .integer(item)
+            case let .uint64Value(item): .unsignedInteger(item)
+            case let .stringValue(item): .string(item)
+            case let .arrayValue(data):
+                try .array(Nodata_Storage_Array(serializedBytes: data).values.map { try value(Nodata_Storage_Value(serializedBytes: $0)) })
+            case let .objectValue(data): try .object(viaMessages(data))
+            default: throw NoDataError.corruptLog
+            }
+        }
+        let long = String(repeating: "é", count: 300)
+        let large: [String: JSONValue] = ["long": .string(long), "nested": .object(["array": .array(Array(repeating: .string(long), count: 3))])]
+        #expect(try viaMessages(ProtobufValueCodec.encode(large)) == large)
+        for _ in 0 ..< Self.iterations {
+            let fields = randomObject(depth: 3, using: &random)
+            let wire = try ProtobufValueCodec.encode(fields)
+            #expect(try viaMessages(wire) == fields)
+            #expect(try ProtobufValueCodec.decode(wire) == fields)
+            #expect(try ProtobufValueCodec.decode(ProtobufValueCodec.encodeWithMessages(fields)) == fields)
+        }
+    }
+
     @Test func protobufRecordSpansStayInBoundsAndMatchRecords() throws {
         var random = SplitMix(seed: 0xBA7C)
         for _ in 0 ..< Self.iterations {
@@ -139,6 +171,34 @@ struct FuzzTests {
             }
             let encodedTicket = try JSONEncoder().encode(ticket)
             #expect(try JSONDirectDecoder.decode(Ticket.self, from: encodedTicket) == ticket)
+        }
+    }
+
+    /// The replay fast path may refuse a line, but any headers it returns must match `JSONDecoder`'s.
+    @Test func replayHeadersAgreeWithJSONDecoder() throws {
+        var random = SplitMix(seed: 0x4EAD)
+        for _ in 0 ..< Self.iterations {
+            let changes = (0 ..< Int.random(in: 1 ... 4, using: &random)).map { index in
+                Change(
+                    revision: UInt64(index) + random.next() % 1000, collection: randomString(using: &random),
+                    id: randomString(using: &random),
+                    fields: random.next() % 4 == 0 ? nil : randomObject(depth: 2, using: &random)
+                )
+            }
+            let line = try changes.count == 1 && random.next() % 2 == 0
+                ? JSONEncoder().encode(changes[0]) : JSONEncoder().encode(changes)
+            for data in [line, mutate(line, using: &random)] {
+                guard let fast = JSONLineHeaders.parse(data) else { continue }
+                let slow = (try? JSONDecoder().decode([ChangeHeader].self, from: data))
+                    ?? (try? JSONDecoder().decode(ChangeHeader.self, from: data)).map { [$0] }
+                let expected = try #require(slow, "\(String(decoding: data, as: UTF8.self))")
+                #expect(fast.map(\.change.id) == expected.map(\.id))
+                #expect(fast.map(\.change.revision) == expected.map(\.revision))
+                #expect(fast.map(\.change.collection) == expected.map(\.collection))
+                #expect(fast.map(\.change.isDelete) == expected.map(\.isDelete))
+                #expect(fast.allSatisfy { !$0.isSealed })
+            }
+            #expect(JSONLineHeaders.parse(line)?.count == changes.count)
         }
     }
 

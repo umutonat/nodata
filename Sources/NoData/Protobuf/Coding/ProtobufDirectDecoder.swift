@@ -47,7 +47,20 @@ final class ProtobufDirectDecoder: Decoder {
             var reader = ProtobufWireDecoder.Reader(buffer, range: range)
             return try reader.value() as! Value
         }
-        if let primitive = Value.self as? ProtobufDirectPrimitive.Type {
+        // Metatype equality avoids a runtime conformance lookup for every nested struct, array, and dictionary.
+        let type: Any.Type = Value.self
+        let primitive: ProtobufDirectPrimitive.Type? = if type == Int64.self { Int64.self }
+        else if type == UInt64.self { UInt64.self }
+        else if type == Float.self { Float.self }
+        else if type == Int32.self { Int32.self }
+        else if type == UInt32.self { UInt32.self }
+        else if type == Int16.self { Int16.self }
+        else if type == UInt16.self { UInt16.self }
+        else if type == Int8.self { Int8.self }
+        else if type == UInt8.self { UInt8.self }
+        else if type == UInt.self { UInt.self }
+        else { nil }
+        if let primitive {
             guard let decoded = try primitive.init(scalar: ProtobufWireScalar(buffer, value: range), buffer: buffer) else {
                 throw mismatch(Value.self, codingPath())
             }

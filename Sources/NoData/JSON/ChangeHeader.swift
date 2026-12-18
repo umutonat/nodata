@@ -13,6 +13,13 @@ struct ChangeHeader: Decodable {
         case fields
     }
 
+    init(revision: UInt64, collection: String, id: String, isDelete: Bool) {
+        self.revision = revision
+        self.collection = collection
+        self.id = id
+        self.isDelete = isDelete
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         revision = try container.decode(UInt64.self, forKey: .revision)

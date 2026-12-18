@@ -25,10 +25,10 @@ struct JournalHint {
         for journal: URL, from handle: FileHandle, collection: String, cipher: JournalCipher
     ) -> JournalHint? {
         let magic = magic(encrypted: cipher.isEncrypted)
-        guard let stored = try? Data(contentsOf: url(for: journal)), stored.count > magic.count + 4,
-              stored.prefix(magic.count) == magic
+        guard let stored = try? Data(contentsOf: url(for: journal), options: .alwaysMapped),
+              stored.count > magic.count + 4, stored.prefix(magic.count) == magic
         else { return nil }
-        let sealed = Data(stored.dropFirst(magic.count).dropLast(4))
+        let sealed = stored[(stored.startIndex + magic.count) ..< (stored.endIndex - 4)]
         let checksum = stored.suffix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
         guard JournalChecksum.value(of: sealed) == checksum, let body = try? cipher.open(sealed),
               let parsed = parse(body), parsed.hint.collection == collection,
@@ -98,30 +98,20 @@ struct JournalHint {
 
     private static func parse(_ body: Data) -> (hint: JournalHint, fingerprint: [UInt64])? {
         body.withUnsafeBytes { raw -> (hint: JournalHint, fingerprint: [UInt64])? in
-            var cursor = 0
-            func integer() -> UInt64? {
-                guard raw.count - cursor >= 8 else { return nil }
-                defer { cursor += 8 }
-                return UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: cursor, as: UInt64.self))
-            }
-            func string() -> String? {
-                guard let count = integer(), count <= UInt64(raw.count - cursor) else { return nil }
-                let start = cursor
-                cursor += Int(count)
-                return String(decoding: UnsafeRawBufferPointer(rebasing: raw[start ..< cursor]), as: UTF8.self)
-            }
-            guard let collection = string(), let covered = integer() else { return nil }
-            let fingerprint = (0 ..< 4).compactMap { _ in integer() }
-            guard fingerprint.count == 4, let revision = integer(), let floor = integer(), let count = integer(),
-                  count <= UInt64(raw.count / 64)
+            var reader = BinaryReader(raw)
+            guard let collection = reader.string64(), let covered = reader.uint64() else { return nil }
+            let fingerprint = (0 ..< 4).compactMap { _ in reader.uint64() }
+            guard fingerprint.count == 4, let revision = reader.uint64(), let floor = reader.uint64(),
+                  let count = reader.uint64(), count <= UInt64(raw.count / 64)
             else { return nil }
             var locations: DocumentTable = [:]
             locations.reserveCapacity(Int(count))
             for _ in 0 ..< count {
-                guard let id = string(), let offset = integer(), let length = integer(), let position = integer(),
-                      let recordRevision = integer(), let lower = integer(), let upper = integer(),
-                      let checksum = integer(), length <= UInt64(Int.max), position <= UInt64(Int.max),
-                      lower <= upper, upper <= UInt64(Int.max), checksum <= UInt64(UInt32.max)
+                guard let id = reader.string64(), let offset = reader.uint64(), let length = reader.uint64(),
+                      let position = reader.uint64(), let recordRevision = reader.uint64(), let lower = reader.uint64(),
+                      let upper = reader.uint64(), let checksum = reader.uint64(), length <= UInt64(Int.max),
+                      position <= UInt64(Int.max), lower <= upper, upper <= UInt64(Int.max),
+                      checksum <= UInt64(UInt32.max)
                 else { return nil }
                 let element = upper == 0 ? nil : ElementSpan(range: Int(lower) ..< Int(upper), checksum: UInt32(checksum))
                 locations[id] = RecordLocation(
@@ -129,7 +119,7 @@ struct JournalHint {
                     element: element
                 )
             }
-            guard cursor == raw.count, locations.count == Int(count) else { return nil }
+            guard reader.isAtEnd, locations.count == Int(count) else { return nil }
             let state = JournalState(locations: locations, revision: revision, historyFloor: floor)
             let hint = JournalHint(collection: collection, coveredLength: covered, state: state)
             return (hint: hint, fingerprint: fingerprint)

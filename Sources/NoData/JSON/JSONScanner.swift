@@ -11,21 +11,26 @@ enum JSONScanner {
     /// bad escapes, lone surrogates, or invalid UTF-8), so fields the decoder skips cannot hide input that
     /// `JSONDecoder` would reject. Stricter is safe: rejected input falls back to `JSONDecoder`.
     /// Returns the end of every object and array, keyed by its start, so later scans can skip containers in one step.
-    static func validate(_ buffer: UnsafeRawBufferPointer) throws -> [Int: Int] {
+    @discardableResult
+    static func validate(_ buffer: UnsafeRawBufferPointer, recordingDepth: Int = .max) throws -> [Int: Int] {
         var ends: [Int: Int] = [:]
         var index = skipWhitespace(buffer, 0, buffer.count)
-        try validateValue(buffer, &index, depth: 0, ends: &ends)
+        try validateValue(buffer, &index, depth: 0, ends: &ends, recording: recordingDepth)
         guard skipWhitespace(buffer, index, buffer.count) == buffer.count else { throw failure() }
         return ends
     }
 
     private static func validateValue(
-        _ buffer: UnsafeRawBufferPointer, _ index: inout Int, depth: Int, ends: inout [Int: Int]
+        _ buffer: UnsafeRawBufferPointer, _ index: inout Int, depth: Int, ends: inout [Int: Int], recording: Int
     ) throws {
         let end = buffer.count
         guard index < end, depth < 256 else { throw failure() }
         let start = index
-        defer { if index > start, buffer[start] == UInt8(ascii: "{") || buffer[start] == UInt8(ascii: "[") { ends[start] = index } }
+        defer {
+            if depth <= recording, index > start, buffer[start] == UInt8(ascii: "{") || buffer[start] == UInt8(ascii: "[") {
+                ends[start] = index
+            }
+        }
         switch buffer[index] {
         case UInt8(ascii: "{"):
             index = skipWhitespace(buffer, index + 1, end)
@@ -39,7 +44,7 @@ enum JSONScanner {
                 index = skipWhitespace(buffer, index, end)
                 guard index < end, buffer[index] == UInt8(ascii: ":") else { throw failure() }
                 index = skipWhitespace(buffer, index + 1, end)
-                try validateValue(buffer, &index, depth: depth + 1, ends: &ends)
+                try validateValue(buffer, &index, depth: depth + 1, ends: &ends, recording: recording)
                 index = skipWhitespace(buffer, index, end)
                 guard index < end else { throw failure() }
                 if buffer[index] == UInt8(ascii: "}") {
@@ -56,7 +61,7 @@ enum JSONScanner {
                 return
             }
             while true {
-                try validateValue(buffer, &index, depth: depth + 1, ends: &ends)
+                try validateValue(buffer, &index, depth: depth + 1, ends: &ends, recording: recording)
                 index = skipWhitespace(buffer, index, end)
                 guard index < end else { throw failure() }
                 if buffer[index] == UInt8(ascii: "]") {

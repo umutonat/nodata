@@ -169,6 +169,43 @@ struct HintTests {
         #expect(indexed.contains("new") && !indexed.contains("0"))
     }
 
+    @Test func savedIndexesAreInstalledNotRebuilt() async throws {
+        for engine in [NoDataEngine.json, .protobuf] {
+            let url = temporaryURL()
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            let indexes = [
+                NoDataIndex(\Note.title), .elements(\Note.tags),
+                NoDataIndex("compound") { NoDataCompoundKey($0.title, $0.tags.count) },
+            ]
+            func open() throws -> NoDataBackend<Note> {
+                engine == .json
+                    ? try .json(DocumentStore(at: url, indexes: indexes))
+                    : try .protobuf(ProtobufDocumentStore(at: url, indexes: indexes))
+            }
+            do {
+                let store = try NoData<Note>(engine, at: url, indexes: indexes)
+                _ = try await store.insert((0 ..< 50).map { (id: "\($0)", value: Note(
+                    title: "t\($0 % 4)", tags: ($0 % 3 == 0) ? [] : ["a", "b\($0 % 5)"], counters: [:], unsignedCounters: [:]
+                )) })
+                _ = try await store.delete(id: "3")
+                #expect(try await store.query(index: "compound", equals: NoDataCompoundKey("t1", 2)).count > 0)
+            }
+            let reopened = try open()
+            switch reopened {
+            case let .json(store):
+                let found = try await store.query(index: "\\Note.title", equals: IndexKey("t1")).map(\.id)
+                #expect(await store.usedSavedIndex)
+                #expect(try await found == store.query { $0.title == "t1" }.map(\.id))
+                #expect(try await store.query(index: "\\Note.tags", equals: IndexKey("b2")).count == 7)
+            case let .protobuf(store):
+                let found = try await store.query(index: "\\Note.title", equals: IndexKey("t1")).map(\.id)
+                #expect(await store.usedSavedIndex)
+                #expect(try await found == store.query { $0.title == "t1" }.map(\.id))
+                #expect(try await store.query(index: "\\Note.tags", equals: IndexKey("b2")).count == 7)
+            }
+        }
+    }
+
     private func note(_ title: String) -> Note {
         Note(title: title, tags: [], counters: [:], unsignedCounters: [:])
     }

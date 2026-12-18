@@ -390,26 +390,44 @@ public actor NoData<Value: Codable & Sendable> {
         initial: @Sendable (NoData) async throws -> [(id: String, value: Value)],
         matches: @Sendable (Value) -> Bool
     ) async throws {
-        func publish(_ documents: [String: Value]) {
-            continuation.yield(documents.sorted { $0.key < $1.key }.map { NoDataDocument(id: $0.key, value: $0.value) })
+        // Kept sorted by ID, so a change costs a binary search and one insert or removal, not a full re-sort.
+        var sorted: [NoDataDocument<Value>] = []
+        func place(_ id: String, _ value: Value?) -> Bool {
+            var (low, high) = (0, sorted.count)
+            while low < high {
+                let middle = (low + high) / 2
+                if sorted[middle].id < id { low = middle + 1 } else { high = middle }
+            }
+            let present = low < sorted.count && sorted[low].id == id
+            switch (present, value) {
+            case (false, nil): return false
+            case let (false, value?): sorted.insert(NoDataDocument(id: id, value: value), at: low)
+            case (true, nil): sorted.remove(at: low)
+            case let (true, value?): sorted[low] = NoDataDocument(id: id, value: value)
+            }
+            return true
         }
         while !Task.isCancelled {
             let start = await currentRevision
-            var documents = try await Dictionary(initial(self).map { ($0.id, $0.value) }, uniquingKeysWith: { $1 })
+            sorted = try await initial(self).map { NoDataDocument(id: $0.id, value: $0.value) }
             // Changes after `start` are replayed; publishing waits until they reach the state the read saw.
             var target = await currentRevision
             let changes = try await observe(after: start)
+            var changed = true
             if target == start {
-                publish(documents)
+                continuation.yield(sorted)
+                changed = false
             }
             do {
                 for try await change in changes {
-                    documents[change.id] = change.value.flatMap { matches($0) ? $0 : nil }
+                    // Writes to documents that neither matched before nor match now leave the results unchanged.
+                    changed = place(change.id, change.value.flatMap { matches($0) ? $0 : nil }) || changed
                     guard change.revision >= target else { continue }
                     // Publish once per commit burst rather than once per document in a large batch.
                     target = await max(target, currentRevision)
-                    if change.revision >= target {
-                        publish(documents)
+                    if change.revision >= target, changed {
+                        continuation.yield(sorted)
+                        changed = false
                     }
                 }
                 return

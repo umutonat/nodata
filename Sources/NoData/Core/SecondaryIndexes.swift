@@ -63,23 +63,22 @@ struct SecondaryIndexes<Value> {
 
     /// Every live document's codes into a key table that holds only keys still in use, for saving.
     func snapshot(_ table: DocumentTable) -> (keys: [IndexKey], documents: [(id: String, codes: [Int32])]) {
-        var remapped: [UInt32: Int32] = [:]
+        var remapped = [Int32](repeating: -1, count: keys.count)
         var used: [IndexKey] = []
         var documents: [(id: String, codes: [Int32])] = []
         documents.reserveCapacity(table.count)
-        for entry in table {
-            guard let number = table.number(of: entry.key), hasEntry(number) else { continue }
+        for number in 0 ..< UInt32(table.numberLimit) {
+            let id = table.id(of: number)
+            guard !id.isEmpty, hasEntry(number) else { continue }
             let codes = flattenedCodes(of: number).map { code -> Int32 in
                 guard code >= 0 else { return code }
-                if let existing = remapped[UInt32(code)] {
-                    return existing
+                if remapped[Int(code)] < 0 {
+                    remapped[Int(code)] = Int32(used.count)
+                    used.append(keys[Int(code)])
                 }
-                let next = Int32(used.count)
-                remapped[UInt32(code)] = next
-                used.append(keys[Int(code)])
-                return next
+                return remapped[Int(code)]
             }
-            documents.append((id: entry.key, codes: codes))
+            documents.append((id: id, codes: codes))
         }
         return (keys: used, documents: documents)
     }
@@ -97,23 +96,29 @@ struct SecondaryIndexes<Value> {
         singleCodes = Array(repeating: Self.noKey, count: table.numberLimit * definitions.count)
         multiCodes = [:]
         sortedCodes = Array(repeating: nil, count: definitions.count)
-        for document in documents {
-            guard let number = table.number(of: document.id), !hasEntry(number),
-                  document.codes.count(where: { $0 < 0 }) == definitions.count - 1,
-                  document.codes.allSatisfy({ $0 == -1 || (0 ..< Int32(savedKeys.count)).contains($0) })
+        let keyCount = Int32(savedKeys.count)
+        for (position, document) in documents.enumerated() {
+            var separators = 0
+            var single = true
+            var run = 0
+            for code in document.codes {
+                if code < 0 {
+                    separators += 1
+                    single = single && run == 1
+                    run = 0
+                } else {
+                    run += 1
+                }
+            }
+            single = single && run == 1
+            guard let number = table.number(of: document.id, likely: UInt32(position)), !hasEntry(number),
+                  separators == definitions.count - 1,
+                  document.codes.allSatisfy({ $0 == -1 || (0 ..< keyCount).contains($0) })
             else {
                 isBuilt = false
                 return false
             }
-            var grouped: Keys = [[]]
-            for code in document.codes {
-                if code < 0 {
-                    grouped.append([])
-                } else {
-                    grouped[grouped.count - 1].append(savedKeys[Int(code)])
-                }
-            }
-            addDocument(number, keys: grouped)
+            addDocument(number, flattened: document.codes, singleKeyPerIndex: single)
         }
         isBuilt = true
         return true
@@ -153,11 +158,11 @@ struct SecondaryIndexes<Value> {
         guard !keys.isEmpty else { return [] }
         var sets: [Set<UInt32>] = []
         for (index, key) in keys.enumerated() {
-            if lastIsPrefix, index == keys.count - 1, let prefix = key.value.base as? String {
+            if lastIsPrefix, index == keys.count - 1, let prefix = key.string {
                 var matches = Set<UInt32>()
                 let sorted = orderedCodes(at: position)
                 var cursor = lowerBound(in: sorted, range: IndexRange(lower: key))
-                while cursor < sorted.count, let text = self.keys[Int(sorted[cursor])].value.base as? String,
+                while cursor < sorted.count, let text = self.keys[Int(sorted[cursor])].string,
                       text.hasPrefix(prefix)
                 {
                     postings[position].union(sorted[cursor], into: &matches)
@@ -207,35 +212,62 @@ struct SecondaryIndexes<Value> {
         return sorted[start ..< end].reduce(0) { $0 + postings[position].count($1) }
     }
 
-    func covers(_ terms: [IndexTerm]) -> Bool {
-        terms.contains { term in definitions.contains { $0.path == term.path } }
+    func covers(_ plan: IndexPlan) -> Bool {
+        plan.terms.contains { term in definitions.contains { $0.path == term.path } }
     }
 
-    /// Returns the smallest candidate set among indexed terms, or `nil` when no term has an index.
-    mutating func candidates(for terms: [IndexTerm], table: DocumentTable) -> Set<String>? {
+    /// Candidate IDs for a plan, or `nil` when it cannot narrow the search. An intersection uses its indexed parts,
+    /// smallest first; a union needs every branch indexed.
+    mutating func candidates(for plan: IndexPlan, table: DocumentTable) -> Set<String>? {
+        numbers(for: plan).map { Set($0.map { table.id(of: $0) }) }
+    }
+
+    private mutating func numbers(for plan: IndexPlan) -> Set<UInt32>? {
+        switch plan {
+        case let .term(term):
+            return numbers(for: term)
+        case let .any(plans):
+            var union = Set<UInt32>()
+            for branch in plans {
+                guard let matches = numbers(for: branch) else { return nil }
+                union.formUnion(matches)
+            }
+            return union
+        case let .all(plans):
+            var sets = plans.compactMap { numbers(for: $0) }
+            guard !sets.isEmpty else { return nil }
+            sets.sort { $0.count < $1.count }
+            var result = sets[0]
+            for set in sets.dropFirst() where !result.isEmpty {
+                result.formIntersection(set)
+            }
+            return result
+        }
+    }
+
+    /// The smallest candidate set among indexes on the term's path, or `nil` when none covers it.
+    private mutating func numbers(for term: IndexTerm) -> Set<UInt32>? {
         var best: Set<UInt32>?
-        for term in terms {
-            for (position, definition) in definitions.enumerated() where definition.path == term.path {
-                let matches: Set<UInt32>
-                if let key = term.key {
-                    matches = codes[key].map { Set(postings[position].members($0)) } ?? []
-                } else {
-                    let sorted = orderedCodes(at: position)
-                    let start = lowerBound(in: sorted, range: term.range)
-                    let end = upperBound(in: sorted, range: term.range, from: start)
-                    // Counting first avoids building a set larger than the best one found so far.
-                    let count = sorted[start ..< end].reduce(0) { $0 + postings[position].count($1) }
-                    guard best == nil || count < best!.count else { continue }
-                    matches = sorted[start ..< end].reduce(into: Set<UInt32>()) {
-                        postings[position].union($1, into: &$0)
-                    }
-                }
-                if best == nil || matches.count < best!.count {
-                    best = matches
+        for (position, definition) in definitions.enumerated() where definition.path == term.path {
+            let matches: Set<UInt32>
+            if let key = term.key {
+                matches = codes[key].map { Set(postings[position].members($0)) } ?? []
+            } else {
+                let sorted = orderedCodes(at: position)
+                let start = lowerBound(in: sorted, range: term.range)
+                let end = upperBound(in: sorted, range: term.range, from: start)
+                // Counting first avoids building a set larger than the best one found so far.
+                let count = sorted[start ..< end].reduce(0) { $0 + postings[position].count($1) }
+                guard best == nil || count < best!.count else { continue }
+                matches = sorted[start ..< end].reduce(into: Set<UInt32>()) {
+                    postings[position].union($1, into: &$0)
                 }
             }
+            if best == nil || matches.count < best!.count {
+                best = matches
+            }
         }
-        return best.map { Set($0.map { table.id(of: $0) }) }
+        return best
     }
 
     /// Captures old and new keys before a write so postings change only after the write commits.
@@ -304,11 +336,19 @@ struct SecondaryIndexes<Value> {
                 flattened.append(Int32(bitPattern: code(for: key)))
             }
         }
+        addDocument(
+            number, flattened: flattened,
+            singleKeyPerIndex: documentKeys.count == definitions.count && documentKeys.allSatisfy { $0.count == 1 }
+        )
+    }
+
+    /// `flattened` holds key codes with `-1` between indexes; `singleKeyPerIndex` means exactly one code per index.
+    private mutating func addDocument(_ number: UInt32, flattened: [Int32], singleKeyPerIndex: Bool) {
         let base = Int(number) * definitions.count
         if base + definitions.count > singleCodes.count {
             singleCodes.append(contentsOf: repeatElement(Self.noKey, count: base + definitions.count - singleCodes.count))
         }
-        if documentKeys.count == definitions.count, documentKeys.allSatisfy({ $0.count == 1 }) {
+        if singleKeyPerIndex {
             var position = 0
             Self.forEachCode(flattened) { _, code in
                 singleCodes[base + position] = code

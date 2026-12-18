@@ -21,6 +21,10 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     private var indexes: SecondaryIndexes<Value>
     /// The journal state a saved `.index` must match; loaded on first index use, then cleared.
     private var savedIndexState: (revision: UInt64, length: UInt64)?
+    /// The journal state the `.index` file already describes, so closing without changes skips rewriting it.
+    private var indexFileState: (revision: UInt64, length: UInt64)?
+    /// For tests: whether the indexes came from the `.index` file rather than a scan.
+    private(set) var usedSavedIndex = false
     private var hintedLength: UInt64 = 0
     /// Set last in `init`; a throwing init still runs `deinit`, which must not persist a partial index.
     private var isOpen = false
@@ -193,7 +197,10 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
                 return
             }
         }
-        if indexes.isBuilt {
+        let fileState = indexFileState
+        let currentRevision = revision
+        let indexFileCurrent = fileState?.revision == currentRevision && fileState?.length == length
+        if indexes.isBuilt, !indexFileCurrent {
             try? IndexSnapshot.write(
                 indexes.snapshot(locations), signature: indexes.signature, revision: revision, length: length,
                 for: url, cipher: cipher, protection: protection
@@ -307,7 +314,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
         guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
         let compression = compression
         let payloads = try await ParallelMap.map(entries.map(\.value)) {
-            try PayloadCompression.compress(ProtobufValueCodec.encode(ProtobufValueEncoder.encode($0)), using: compression)
+            try PayloadCompression.compress(ProtobufValueEncoder.encodeWire($0), using: compression)
         }
         // Encoding may have suspended, letting another write add one of these IDs.
         guard ids.allSatisfy({ locations[$0] == nil }) else { throw NoDataError.documentAlreadyExists }
@@ -378,11 +385,10 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     func query(_ predicate: Predicate<Value>) async throws -> [(id: String, value: Value)] {
-        let terms = PredicatePlanner.terms(in: predicate)
-        if indexes.covers(terms) {
+        if let plan = PredicatePlanner.plan(for: predicate), indexes.covers(plan) {
             try await buildIndexesIfNeeded()
             try await settle()
-            if let candidates = indexes.candidates(for: terms, table: locations) {
+            if let candidates = indexes.candidates(for: plan, table: locations) {
                 return try await values(of: Array(candidates)) { try predicate.evaluate($0) }
             }
         }
@@ -405,7 +411,9 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             readRecord: { try Self.readBatchData(at: $0, from: $1) }
         ) { entries, bytes, whole, reader in
             if whole {
-                return try Self.matchBatch(bytes[0], entries: entries, cipher: cipher, reader: reader, filter: filter)
+                return try Self.matchBatch(bytes[0], entries: entries, cipher: cipher, reader: reader) {
+                    try filter($1) ? $1 : nil
+                }.map { (id: $0.id, value: $0.result) }
             }
             return try zip(entries, bytes).compactMap { entry, element in
                 let record = try element.withUnsafeBytes { try ProtobufRecordView($0, record: 0 ..< $0.count) }
@@ -416,17 +424,17 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     /// Decodes the entries' records from one batch, reading payloads in place when the batch parses as views.
-    private static func matchBatch(
+    private static func matchBatch<Result>(
         _ data: Data, entries: [(id: String, location: RecordLocation)], cipher: JournalCipher, reader: FileHandle,
-        filter: (Value) throws -> Bool
-    ) throws -> [(id: String, value: Value)] {
+        transform: (String, Value) throws -> Result?
+    ) throws -> [(id: String, result: Result)] {
         guard let records = ProtobufRecordView.records(in: data) else { throw NoDataError.corruptLog }
         return try entries.compactMap { entry in
             guard records.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }
             let value = try value(
                 of: records[entry.location.position], in: data, for: entry, cipher: cipher, reader: reader
             )
-            return try filter(value) ? (id: entry.id, value: value) : nil
+            return try transform(entry.id, value).map { (id: entry.id, result: $0) }
         }
     }
 
@@ -494,8 +502,9 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             savedIndexState = nil
             if saved.revision == revision, !commits.hasPending, let contents = IndexSnapshot.load(
                 for: url, signature: indexes.signature, revision: saved.revision, length: saved.length, cipher: cipher
-            ) {
-                _ = indexes.install(keys: contents.keys, documents: contents.documents, table: locations)
+            ), indexes.install(keys: contents.keys, documents: contents.documents, table: locations) {
+                indexFileState = saved
+                usedSavedIndex = true
             }
         }
         while !indexes.isBuilt {
@@ -503,7 +512,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             let start = revision
             let extract = indexes.extractor
             let entries = try await Signposts.interval("Index build") {
-                try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
+                try await scan { _, value in extract(value) }.map { (id: $0.id, keys: $0.result) }
             }
             if !indexes.isBuilt, !commits.hasPending, revision == start {
                 indexes.install(entries, table: locations)
@@ -561,23 +570,20 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     func query(where predicate: @escaping @Sendable (Value) -> Bool) async throws -> [(id: String, value: Value)] {
+        try await scan { predicate($1) ? $1 : nil }.sorted { $0.id < $1.id }.map { (id: $0.id, value: $0.result) }
+    }
+
+    /// Decodes every live document on worker tasks and keeps the non-`nil` results, in no particular order.
+    private func scan<Result: Sendable>(
+        _ transform: @escaping @Sendable (String, Value) throws -> Result?
+    ) async throws -> [(id: String, result: Result)] {
         try await settle()
-        let entries: [(id: String, location: RecordLocation)] = locations.map { (id: $0.key, location: $0.value) }
-        let ordered = entries.sorted { first, second in
-            if first.location.offset != second.location.offset {
-                return first.location.offset < second.location.offset
-            }
-            return first.location.position < second.location.position
-        }
+        let ordered = locations.fileOrder()
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
-        #if os(watchOS)
-            let workerCount = 1
-        #else
-            let workerCount = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
-        #endif
-        return try await withThrowingTaskGroup(of: [(id: String, value: Value)].self) { group in
-            var matches: [(id: String, value: Value)] = []
+        let workerCount = CandidateReads.workerCount
+        return try await withThrowingTaskGroup(of: [(id: String, result: Result)].self) { group in
+            var matches: [(id: String, result: Result)] = []
             var outstanding = 0
             var index = 0
             while index < ordered.count {
@@ -590,7 +596,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
                 let data = try Self.readBatchData(at: location, from: reader)
                 let cipher = cipher
                 group.addTask {
-                    try Self.matchBatch(data, entries: batchEntries, cipher: cipher, reader: reader, filter: predicate)
+                    try Self.matchBatch(data, entries: batchEntries, cipher: cipher, reader: reader, transform: transform)
                 }
                 outstanding += 1
                 if outstanding >= workerCount, let partial = try await group.next() {
@@ -601,7 +607,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
             for try await partial in group {
                 matches.append(contentsOf: partial)
             }
-            return matches.sorted { $0.id < $1.id }
+            return matches
         }
     }
 
@@ -1022,7 +1028,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     private func encode(_ value: Value) throws -> Data {
-        try PayloadCompression.compress(ProtobufValueCodec.encode(ProtobufValueEncoder.encode(value)), using: compression)
+        try PayloadCompression.compress(ProtobufValueEncoder.encodeWire(value), using: compression)
     }
 
     private func decode(_ data: Data) throws -> Value {
@@ -1036,13 +1042,7 @@ actor ProtobufDocumentStore<Value: Codable & Sendable> {
     }
 
     private func visitValues(_ visit: (String, Value) throws -> Void) throws {
-        let entries: [(id: String, location: RecordLocation)] = locations.map { (id: $0.key, location: $0.value) }
-        let ordered = entries.sorted { first, second in
-            if first.location.offset != second.location.offset {
-                return first.location.offset < second.location.offset
-            }
-            return first.location.position < second.location.position
-        }
+        let ordered = locations.fileOrder()
         for entry in ordered {
             let batch = try readBatch(at: entry.location)
             guard batch.records.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }

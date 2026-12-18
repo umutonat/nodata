@@ -15,6 +15,17 @@ struct IndexRange: Sendable {
         self.lower = lower
     }
 
+    /// Strings starting with `prefix`, bounded above by the prefix with its last character incremented. That bound
+    /// may include a few strings without the prefix, which the full predicate filters out; it never excludes one.
+    init?(prefix: String) {
+        guard let last = prefix.unicodeScalars.last, let next = Unicode.Scalar(last.value + 1) else { return nil }
+        var upperText = String(prefix.unicodeScalars.dropLast())
+        upperText.unicodeScalars.append(next)
+        lower = IndexKey(prefix)
+        upper = IndexKey(upperText)
+        upperInclusive = false
+    }
+
     init<Key: Comparable & Hashable & Sendable>(_ range: some RangeExpression<Key>) throws {
         switch range {
         case let range as Range<Key>:

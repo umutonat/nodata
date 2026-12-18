@@ -15,6 +15,10 @@ actor DocumentStore<Value: Codable & Sendable> {
     private var indexes: SecondaryIndexes<Value>
     /// The journal state a saved `.index` must match; loaded on first index use, then cleared.
     private var savedIndexState: (revision: UInt64, length: UInt64)?
+    /// The journal state the `.index` file already describes, so closing without changes skips rewriting it.
+    private var indexFileState: (revision: UInt64, length: UInt64)?
+    /// For tests: whether the indexes came from the `.index` file rather than a scan.
+    private(set) var usedSavedIndex = false
     private var hintedLength: UInt64 = 0
     /// Set last in `init`; a throwing init still runs `deinit`, which must not persist a partial index.
     private var isOpen = false
@@ -73,27 +77,34 @@ actor DocumentStore<Value: Codable & Sendable> {
         var snapshotPhase = false
         let validLength = try Self.scan(handle, from: hint?.coveredLength ?? 0) { line, offset in
             let payload = try JournalChecksum.jsonPayload(line)
-            try Self.checkEncryption(payload, cipher: cipher)
-            if offset == 0, let checkpoint = try? JSONDecoder().decode(JSONCheckpoint.self, from: payload) {
-                guard checkpoint.kind == "checkpoint" else { throw NoDataError.corruptLog }
-                if let storedCollection = checkpoint.collection, storedCollection != collectionName {
-                    throw NoDataError.incompatibleType
-                }
-                loadedRevision = checkpoint.revision
-                loadedFloor = checkpoint.revision
-                snapshotPhase = true
-                return true
-            }
             let changes: [ChangeHeader]
-            do {
-                changes = try Self.decodeHeaders(payload, cipher: cipher)
-            } catch let error as NoDataError where error == .decryptionFailed {
-                throw error
-            } catch {
-                throw NoDataError.corruptLog
+            let spans: [ElementSpan]?
+            if let fast = JSONLineHeaders.parse(payload) {
+                try Self.checkEncryption(fast, payload: payload, cipher: cipher)
+                changes = fast.map(\.change)
+                spans = ElementSpan.list(in: payload, ranges: fast.map(\.range), count: fast.count)
+            } else {
+                try Self.checkEncryption(payload, cipher: cipher)
+                if offset == 0, let checkpoint = try? JSONDecoder().decode(JSONCheckpoint.self, from: payload) {
+                    guard checkpoint.kind == "checkpoint" else { throw NoDataError.corruptLog }
+                    if let storedCollection = checkpoint.collection, storedCollection != collectionName {
+                        throw NoDataError.incompatibleType
+                    }
+                    loadedRevision = checkpoint.revision
+                    loadedFloor = checkpoint.revision
+                    snapshotPhase = true
+                    return true
+                }
+                do {
+                    changes = try Self.decodeHeaders(payload, cipher: cipher)
+                } catch let error as NoDataError where error == .decryptionFailed {
+                    throw error
+                } catch {
+                    throw NoDataError.corruptLog
+                }
+                spans = ElementSpan.list(in: payload, ranges: Self.elementRanges(payload), count: changes.count)
             }
             guard !changes.isEmpty else { throw NoDataError.corruptLog }
-            let spans = ElementSpan.list(in: payload, ranges: Self.elementRanges(payload), count: changes.count)
             for (position, change) in changes.enumerated() {
                 guard change.collection == collectionName else { throw NoDataError.incompatibleType }
                 if snapshotPhase, change.revision <= loadedFloor {
@@ -160,7 +171,10 @@ actor DocumentStore<Value: Codable & Sendable> {
                 return
             }
         }
-        if indexes.isBuilt {
+        let fileState = indexFileState
+        let currentRevision = revision
+        let indexFileCurrent = fileState?.revision == currentRevision && fileState?.length == length
+        if indexes.isBuilt, !indexFileCurrent {
             try? IndexSnapshot.write(
                 indexes.snapshot(locations), signature: indexes.signature, revision: revision, length: length,
                 for: url, cipher: cipher, protection: protection
@@ -292,7 +306,8 @@ actor DocumentStore<Value: Codable & Sendable> {
         }
         guard UInt64(entries.count) <= UInt64.max - revision else { throw NoDataError.revisionExhausted }
         let encoded = try Self.storedChanges(parts, firstRevision: revision + 1, collection: collection)
-        let headers = try JSONDecoder().decode([ChangeHeader].self, from: encoded)
+        let fast = JSONLineHeaders.parse(encoded)
+        let headers = try fast?.map(\.change) ?? JSONDecoder().decode([ChangeHeader].self, from: encoded)
         guard headers.count == entries.count, headers.allSatisfy({ !$0.isDelete }) else {
             throw NoDataError.invalidDocument
         }
@@ -305,7 +320,8 @@ actor DocumentStore<Value: Codable & Sendable> {
         let pendingIndex = try indexes.updates(ids: ids, values: entries.map(\.value), table: locations)
         let onDisk = try Self.sealPayload(encoded, cipher: cipher)
         let (offset, length, end) = try append(onDisk)
-        let spans = ElementSpan.list(in: onDisk, ranges: Self.elementRanges(onDisk), count: headers.count)
+        let ranges = cipher.isEncrypted ? Self.elementRanges(onDisk) : fast?.map(\.range) ?? Self.elementRanges(onDisk)
+        let spans = ElementSpan.list(in: onDisk, ranges: ranges, count: headers.count)
         stage(
             offset: offset, end: end,
             applying: headers.enumerated().map { position, header in
@@ -424,8 +440,8 @@ actor DocumentStore<Value: Codable & Sendable> {
         ) { entries, bytes, whole, _ in
             if whole {
                 return try Self.matchBatch(
-                    Self.openPayload(bytes[0], cipher: cipher), entries: entries, collection: collection, predicate: filter
-                )
+                    Self.openPayload(bytes[0], cipher: cipher), entries: entries, collection: collection
+                ) { try filter($1) ? $1 : nil }.map { (id: $0.id, value: $0.result) }
             }
             return try zip(entries, bytes).compactMap { entry, element in
                 let value = try Self.elementValue(
@@ -529,11 +545,10 @@ actor DocumentStore<Value: Codable & Sendable> {
     }
 
     func query(_ predicate: Predicate<Value>) async throws -> [(id: String, value: Value)] {
-        let terms = PredicatePlanner.terms(in: predicate)
-        if indexes.covers(terms) {
+        if let plan = PredicatePlanner.plan(for: predicate), indexes.covers(plan) {
             try await buildIndexesIfNeeded()
             try await settle()
-            if let candidates = indexes.candidates(for: terms, table: locations) {
+            if let candidates = indexes.candidates(for: plan, table: locations) {
                 return try await values(of: Array(candidates)) { try predicate.evaluate($0) }
             }
         }
@@ -546,8 +561,9 @@ actor DocumentStore<Value: Codable & Sendable> {
             savedIndexState = nil
             if saved.revision == revision, !commits.hasPending, let contents = IndexSnapshot.load(
                 for: url, signature: indexes.signature, revision: saved.revision, length: saved.length, cipher: cipher
-            ) {
-                _ = indexes.install(keys: contents.keys, documents: contents.documents, table: locations)
+            ), indexes.install(keys: contents.keys, documents: contents.documents, table: locations) {
+                indexFileState = saved
+                usedSavedIndex = true
             }
         }
         while !indexes.isBuilt {
@@ -555,7 +571,7 @@ actor DocumentStore<Value: Codable & Sendable> {
             let start = revision
             let extract = indexes.extractor
             let entries = try await Signposts.interval("Index build") {
-                try await query { _ in true }.map { (id: $0.id, keys: extract($0.value)) }
+                try await scan { _, value in extract(value) }.map { (id: $0.id, keys: $0.result) }
             }
             if !indexes.isBuilt, !commits.hasPending, revision == start {
                 indexes.install(entries, table: locations)
@@ -620,19 +636,22 @@ actor DocumentStore<Value: Codable & Sendable> {
     }
 
     func query(where predicate: @escaping @Sendable (Value) -> Bool) async throws -> [(id: String, value: Value)] {
+        try await scan { predicate($1) ? $1 : nil }.sorted { $0.id < $1.id }.map { (id: $0.id, value: $0.result) }
+    }
+
+    /// Decodes every live document on worker tasks and keeps the non-`nil` results, in no particular order.
+    private func scan<Result: Sendable>(
+        _ transform: @escaping @Sendable (String, Value) throws -> Result?
+    ) async throws -> [(id: String, result: Result)] {
         try await settle()
         let ordered = orderedLocations()
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
         let collectionName = collection
         let cipher = cipher
-        #if os(watchOS)
-            let workerCount = 1
-        #else
-            let workerCount = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
-        #endif
-        return try await withThrowingTaskGroup(of: [(id: String, value: Value)].self) { group in
-            var matches: [(id: String, value: Value)] = []
+        let workerCount = CandidateReads.workerCount
+        return try await withThrowingTaskGroup(of: [(id: String, result: Result)].self) { group in
+            var matches: [(id: String, result: Result)] = []
             var outstanding = 0
             var index = 0
             while index < ordered.count {
@@ -646,7 +665,7 @@ actor DocumentStore<Value: Codable & Sendable> {
                 group.addTask {
                     try Self.matchBatch(
                         Self.openPayload(stored, cipher: cipher), entries: entries, collection: collectionName,
-                        predicate: predicate
+                        transform: transform
                     )
                 }
                 outstanding += 1
@@ -658,7 +677,7 @@ actor DocumentStore<Value: Codable & Sendable> {
             for try await partial in group {
                 matches.append(contentsOf: partial)
             }
-            return matches.sorted { $0.id < $1.id }
+            return matches
         }
     }
 
@@ -933,23 +952,29 @@ actor DocumentStore<Value: Codable & Sendable> {
         _ = try handle.seek(toOffset: start)
         var pending = Data()
         var offset = start
-        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
-            let previousCount = pending.count
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            var searchFrom = pending.count
             pending.append(chunk)
-            var searchFrom = pending.startIndex + previousCount
-            while let newline = pending[searchFrom...].firstIndex(of: 0x0A) {
-                guard newline - pending.startIndex < RecordLocation.maximumRecordLength else {
-                    throw NoDataError.corruptLog
+            var lineStart = 0
+            while true {
+                let found = pending.withUnsafeBytes { raw -> Int? in
+                    guard searchFrom < raw.count,
+                          let hit = memchr(raw.baseAddress! + searchFrom, 0x0A, raw.count - searchFrom)
+                    else { return nil }
+                    return raw.baseAddress!.distance(to: UnsafeRawPointer(hit))
                 }
-                let continueScanning = try visit(Data(pending[..<newline]), offset)
-                let consumed = newline - pending.startIndex + 1
-                pending.removeFirst(consumed)
-                offset += UInt64(consumed)
+                guard let newline = found else { break }
+                guard newline - lineStart < RecordLocation.maximumRecordLength else { throw NoDataError.corruptLog }
+                let continueScanning = try visit(pending.subdata(in: lineStart ..< newline), offset)
+                offset += UInt64(newline - lineStart + 1)
                 if !continueScanning {
                     return offset
                 }
-                searchFrom = pending.startIndex
+                lineStart = newline + 1
+                searchFrom = lineStart
             }
+            guard pending.count - lineStart < RecordLocation.maximumRecordLength else { throw NoDataError.corruptLog }
+            pending = lineStart == 0 ? pending : pending.subdata(in: lineStart ..< pending.count)
         }
         return offset
     }
@@ -997,6 +1022,27 @@ actor DocumentStore<Value: Codable & Sendable> {
         guard let keys = topLevelKeys(Data(element)), !keys.contains("kind") else { return }
         if keys.contains("sealed") != cipher.isEncrypted {
             throw NoDataError.encryptionMismatch
+        }
+    }
+
+    /// The fast-path form of the check above: every change in a line must match the store's encryption, and an
+    /// encrypted line's first sealed document must open with the configured key.
+    private static func checkEncryption(
+        _ headers: [JSONLineHeaders.Header], payload: Data, cipher: JournalCipher
+    ) throws {
+        guard let first = headers.first else { return }
+        if first.isSealed != cipher.isEncrypted {
+            throw NoDataError.encryptionMismatch
+        }
+        guard headers.allSatisfy({ $0.isSealed == cipher.isEncrypted }) else { throw NoDataError.corruptLog }
+        guard cipher.isEncrypted, let sealed = headers.first(where: { !$0.change.isDelete }) else { return }
+        let element = payload[(payload.startIndex + sealed.range.lowerBound) ..< (payload.startIndex + sealed.range.upperBound)]
+        do {
+            _ = try openSealed(JSONDecoder().decode(SealedChange.self, from: element), cipher: cipher)
+        } catch let error as NoDataError {
+            throw error
+        } catch {
+            throw NoDataError.corruptLog
         }
     }
 
@@ -1108,13 +1154,7 @@ actor DocumentStore<Value: Codable & Sendable> {
     }
 
     private func orderedLocations() -> [(id: String, location: RecordLocation)] {
-        let entries: [(id: String, location: RecordLocation)] = locations.map { (id: $0.key, location: $0.value) }
-        return entries.sorted { first, second in
-            if first.location.offset != second.location.offset {
-                return first.location.offset < second.location.offset
-            }
-            return first.location.position < second.location.position
-        }
+        locations.fileOrder()
     }
 
     private func visitValues(_ visit: (String, Value) throws -> Void) throws {
@@ -1155,19 +1195,19 @@ actor DocumentStore<Value: Codable & Sendable> {
         return try decoder.decode([TypedChange<Value>].self, from: data)
     }
 
-    private static func matchBatch(
+    private static func matchBatch<Result>(
         _ data: Data, entries: [(id: String, location: RecordLocation)], collection: String,
-        predicate: (Value) throws -> Bool
-    ) throws -> [(id: String, value: Value)] {
-        var matches: [(id: String, value: Value)] = []
+        transform: (String, Value) throws -> Result?
+    ) throws -> [(id: String, result: Result)] {
+        var matches: [(id: String, result: Result)] = []
         if let typed = try? decodeTypedChanges(data) {
             for entry in entries {
                 guard typed.indices.contains(entry.location.position) else { throw NoDataError.corruptLog }
                 let change = typed[entry.location.position]
                 guard change.id == entry.id, change.revision == entry.location.revision,
                       change.collection == collection, let value = change.fields else { throw NoDataError.corruptLog }
-                if try predicate(value) {
-                    matches.append((id: entry.id, value: value))
+                if let result = try transform(entry.id, value) {
+                    matches.append((id: entry.id, result: result))
                 }
             }
         } else {
@@ -1178,8 +1218,8 @@ actor DocumentStore<Value: Codable & Sendable> {
                 guard change.id == entry.id, change.revision == entry.location.revision,
                       change.collection == collection, let fields = change.fields else { throw NoDataError.corruptLog }
                 let value = try JSONDecoder().decode(Value.self, from: JSONEncoder().encode(fields))
-                if try predicate(value) {
-                    matches.append((id: entry.id, value: value))
+                if let result = try transform(entry.id, value) {
+                    matches.append((id: entry.id, result: result))
                 }
             }
         }

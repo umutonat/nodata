@@ -10,6 +10,13 @@ final class ProtobufValueEncoder: Encoder {
         self.codingPath = codingPath
     }
 
+    /// Encodes a value straight to `Object` wire bytes.
+    static func encodeWire(_ value: some Encodable) throws -> Data {
+        let box = ProtobufValueBox()
+        try value.encode(to: ProtobufValueEncoder(box: box))
+        return try ProtobufWireEncoder.object(box)
+    }
+
     static func encode(_ value: some Encodable) throws -> [String: JSONValue] {
         let box = ProtobufValueBox()
         try value.encode(to: ProtobufValueEncoder(box: box))

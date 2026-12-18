@@ -94,7 +94,7 @@ let store = try NoData<Note>(indexes: [NoDataIndex(\Note.title), .elements(\Note
 let tagged = try await store.query(#Predicate { $0.tags.contains("swift") && $0.title != "Draft" })
 ```
 
-An index is used when the predicate's top-level `&&` chain contains `property == value`, a comparison such as `property < value` or `value <= property`, or `array.contains(value)` on an indexed key path, including nested paths such as `\.metadata.region`. Comparisons on the same property combine into one range. NoData then evaluates the whole predicate on just those candidates. Anything else, such as `||`, `!=`, or string matching, still returns correct results through a full scan. `.elements` indexes each element of an array. Index values must be `Hashable`, and the value in the predicate must have the same type as the property.
+An index is used for `property == value`, a comparison such as `property < value` or `value <= property`, `string.starts(with: prefix)`, or `array.contains(value)` on an indexed key path, including nested paths such as `\.metadata.region`. Comparisons on the same property combine into one range. In an `&&` chain, every indexed part narrows the candidates and the other parts are checked afterwards; an `||` uses indexes only when both sides can. NoData then evaluates the whole predicate on just those candidates. Anything else, such as `!=` or other string matching, still returns correct results through a full scan. `.elements` indexes each element of an array. Index values must be `Hashable`, and the value in the predicate must have the same type as the property.
 
 Indexes can also be declared with a name and closure, then queried by name:
 
@@ -202,7 +202,7 @@ struct NotesView: View {
 }
 ```
 
-Each update re-evaluates only the changed documents, but publishes the whole result array, so keep live results to sets you would display. Like `observe()`, an active live result blocks compaction.
+Each update re-evaluates only the changed documents and skips writes that leave the results unchanged, but publishes the whole result array, so keep live results to sets you would display. Like `observe()`, an active live result blocks compaction.
 
 ## Migrate between types, engines, or keys
 
@@ -279,7 +279,7 @@ Store operations emit signpost intervals (subsystem `NoData`, Points of Interest
 
 - Each Swift type gets an Application Support directory under `NoData/<encoded type>/`. JSON uses `store.ndjson`; protobuf uses `store.pbdb`. Pass `at: URL` to choose a file yourself. Renaming or moving a Swift type changes its storage identity, even with an explicit file URL. Migrate while the old type remains available, with `migrate(from:batchSize:transform:)`. Backup/restore does not rename a stored type.
 - Writes are actor-serialized and synchronized to disk. Opening a second writer for the same file throws `NoDataError.storeAlreadyOpen`; external programs that ignore advisory locks are not supported.
-- Document bodies load on demand, while an index of live IDs and recently decoded batches remain in memory. Each document's location includes a checksum of its own bytes, so a point read loads, verifies, and (for encrypted stores) decrypts just that document instead of its whole batch. Opening loads a `.hint` cache of that index and replays only records written after it; a missing, damaged, or outdated hint is ignored and the whole log is replayed instead. Predicate queries decode independent batches in parallel (up to four workers on macOS/iOS, one on watchOS) but still scan every live document; use declared indexes for fast lookups. Indexed queries read only matching documents, in file order and in parallel. Protobuf documents decode directly into your type from the stored bytes, and large inserts encode on several workers. In memory, each live document costs about 75 bytes (IDs longer than 15 UTF-8 bytes add their own allocation), and about 15 more bytes for one declared index once built (measured with 200,000 documents; see below). Each ID is stored once and shared by the indexes. A saved index is loaded the first time an index is used, not when the store opens. `forEach(where:visit:)` remains a single-worker streaming scan. Acknowledged history can be compacted as described above.
+- Document bodies load on demand, while an index of live IDs and recently decoded batches remain in memory. Each document's location includes a checksum of its own bytes, so a point read loads, verifies, and (for encrypted stores) decrypts just that document instead of its whole batch. Opening loads a `.hint` cache of that index and replays only records written after it; a missing, damaged, or outdated hint is ignored and the whole log is replayed instead. Predicate queries decode independent batches in parallel (one worker per performance core, at least four and at most 16, on macOS/iOS; one on watchOS) but still scan every live document; use declared indexes for fast lookups. Indexed queries read only matching documents, in file order and in parallel. Protobuf documents decode directly into your type from the stored bytes, and large inserts encode on several workers. In memory, each live document costs about 75 bytes (IDs longer than 15 UTF-8 bytes add their own allocation), and about 15 more bytes for one declared index once built (measured with 200,000 documents; see below). Each ID is stored once and shared by the indexes. A saved index is loaded the first time an index is used, not when the store opens. `forEach(where:visit:)` remains a single-worker streaming scan. Acknowledged history can be compacted as described above.
 - To bound the live-ID index on memory-constrained devices, pass `maximumLiveDocuments:` when creating `NoData<T>`. It must be positive, and the limit is enforced on both writes and reopen, including compacted snapshots. The default is unlimited; a limit does not bound payload size or the result returned by `all()`.
 - Protobuf stores can compress each document with `compression: .lzfse` or `.zlib`, using Apple's Compression framework. Documents that would not shrink, or are smaller than 96 bytes, are stored as-is. Compression can be switched on or off at any time; each document records whether it is compressed. On the test's repetitive text documents it saved 40 to 55%; it does not apply to JSON stores, which stay human-readable.
 - Protobuf updates through `update(id:mutate:)` and `update(ids:mutate:)` write only the changed top-level properties when a document is at least 1 KB and the change is less than half its size. Reads rebuild the document from up to eight such patches; compaction writes the full document again. Nested properties are replaced whole, and an update that removes a property writes the whole document.
@@ -308,40 +308,40 @@ The million-document benchmarks exercise the concrete stores directly, not the `
 
 ### One million documents (release mode, checksummed records)
 
-Measured on December 10, 2026 with Apple Swift 6.4 on the same Apple Silicon machine. Each column is one run, rounded as shown; the values are not performance guarantees. Encryption was off.
+Measured on December 18, 2026 with Apple Swift 6.4 on the same Apple Silicon machine (14 cores, 10 performance). Each column is one run, rounded as shown; the values are not performance guarantees. Encryption was off.
 
 | Operation | JSON store | Protobuf store |
 | --- | ---: | ---: |
-| Batch insert (s) | 6.44 | 4.32 |
-| 1,000 point reads (s) | 0.0089 | 0.0075 |
-| Nested-field query, full scan (s) | 2.91 | 1.88 |
-| First indexed query, builds index (s) | 4.45 | 3.36 |
-| 1,000 indexed lookups (s) | 0.010 | 0.009 |
-| 1,000 updates (s) | 0.089 | 0.021 |
-| 1,000 deletes (s) | 0.0022 | 0.0012 |
-| Reopen, full replay (s) | 5.40 | 0.53 |
-| Reopen with `.hint` file (s) | 0.067 | 0.067 |
-| Reopen with saved index + first indexed query (s) | 0.79 | 0.79 |
+| Batch insert (s) | 4.39 | 3.06 |
+| 1,000 point reads (s) | 0.0092 | 0.0066 |
+| Nested-field query, full scan (s) | 1.66 | 1.16 |
+| First indexed query, builds index (s) | 2.29 | 1.65 |
+| 1,000 indexed lookups (s) | 0.010 | 0.008 |
+| 1,000 updates (s) | 0.096 | 0.017 |
+| 1,000 deletes (s) | 0.0024 | 0.0012 |
+| Reopen, full replay (s) | 1.11 | 0.52 |
+| Reopen with `.hint` file (s) | 0.063 | 0.065 |
+| Reopen with saved index + first indexed query (s) | 0.25 | 0.24 |
 | Database log (MB) | 435.7 | 400.7 |
 
-Both runs used the default, unlimited live-document count. The JSON run also generated a separate 347 MB fixture in 5.14s; fixture generation is excluded. Compaction is not included in these timings. Updates and deletes ran after the index was built, so they include keeping it current. Closure queries still inspect every live document; indexed lookups and indexable `#Predicate` queries do not.
+Both runs used the default, unlimited live-document count. The JSON run also generated a separate 347 MB fixture in 5.49s; fixture generation is excluded. Compaction is not included in these timings. Updates and deletes ran after the index was built, so they include keeping it current. Closure queries still inspect every live document; indexed lookups and indexable `#Predicate` queries do not.
 
 ### Single operations (release mode, 100,000 documents)
 
-Measured on December 10, 2026 through `NoData<T>`, one run per row, averaged over 1,000 calls. "Get" reads IDs in nearby order, so consecutive reads often share a cached batch; "random get" reads IDs in random order, so each read usually loads a different batch from disk.
+Measured on December 18, 2026 through `NoData<T>`, one run per row, averaged over 1,000 calls. "Get" reads IDs in nearby order, so consecutive reads often share a cached batch; "random get" reads IDs in random order, so each read usually loads a different batch from disk.
 
 | Microseconds per call | Put | Get | Random get | Update | Delete |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| JSON | 50 | 9 | 9 | 70 | 36 |
-| JSON, indexed | 50 | 9 | 9 | 73 | 38 |
-| JSON, encrypted | 93 | 12 | 12 | 89 | 40 |
-| Protobuf | 46 | 7 | 6 | 57 | 35 |
-| Protobuf, indexed | 50 | 7 | 7 | 64 | 40 |
-| Protobuf, encrypted | 47 | 9 | 8 | 60 | 33 |
+| JSON | 43 | 8 | 8 | 65 | 33 |
+| JSON, indexed | 49 | 8 | 8 | 70 | 37 |
+| JSON, encrypted | 65 | 12 | 12 | 91 | 42 |
+| Protobuf | 41 | 7 | 6 | 49 | 31 |
+| Protobuf, indexed | 42 | 6 | 7 | 53 | 38 |
+| Protobuf, encrypted | 41 | 8 | 8 | 55 | 31 |
 
-Each write waits for `fsync`, so put, update, and delete costs are dominated by the disk. These rows use one writer at a time. With 16 concurrent writers sharing syncs, throughput was about 28,000 to 35,000 puts per second on each engine across runs, compared with about 20,000 when every write synced alone. Run artifacts are ignored by Git under `.build/performance/<run-id>`; remove old runs when no longer needed.
+Each write waits for `fsync`, so put, update, and delete costs are dominated by the disk. These rows use one writer at a time. With 16 concurrent writers sharing syncs, throughput was about 29,000 to 38,000 puts per second on each engine across runs, compared with about 20,000 when every write synced alone. Run artifacts are ignored by Git under `.build/performance/<run-id>`; remove old runs when no longer needed.
 
-An indexed query returning 5,000 of the 100,000 documents took 20 ms on JSON and 14 ms on protobuf, averaged over 10 queries. Decoding one benchmark document takes about 3 µs from protobuf and about 4.2 µs from JSON, against about 4.9 µs with Foundation's `JSONDecoder`.
+An indexed query returning 5,000 of the 100,000 documents took 20 ms on JSON and 14 ms on protobuf, averaged over 10 queries. Decoding one benchmark document takes about 3.1 µs from protobuf and about 4.0 µs from JSON, against about 4.9 µs with Foundation's `JSONDecoder`; encoding one to protobuf takes about 3.4 µs.
 
 ### Memory (release mode, 200,000 documents)
 

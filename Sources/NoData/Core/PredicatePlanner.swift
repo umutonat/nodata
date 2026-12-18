@@ -1,25 +1,16 @@
 import Foundation
 
-/// Finds `property == constant`, `property < constant` (and the other comparisons), and `array.contains(constant)`
-/// terms in the top-level `&&` chain of a `#Predicate`. Any term can narrow candidates through a matching index;
+/// Finds `property == constant`, comparisons such as `property < constant`, `string.hasPrefix(constant)`, and
+/// `array.contains(constant)` terms, combined with `&&` and `||`, in a `#Predicate`. Plans only narrow candidates:
 /// the full predicate still filters every candidate.
 enum PredicatePlanner {
-    static func terms(in predicate: Predicate<some Any>) -> [IndexTerm] {
-        let terms = (predicate.expression as? PlannableExpression)?.indexTerms(for: predicate.variable.key) ?? []
-        var merged: [IndexTerm] = []
-        for term in terms {
-            if term.key == nil, let index = merged.firstIndex(where: { $0.key == nil && $0.path == term.path }) {
-                merged[index] = IndexTerm(path: term.path, range: merged[index].range.intersection(term.range))
-            } else {
-                merged.append(term)
-            }
-        }
-        return merged
+    static func plan(for predicate: Predicate<some Any>) -> IndexPlan? {
+        (predicate.expression as? PlannableExpression)?.indexPlan(for: predicate.variable.key)?.simplified()
     }
 }
 
 protocol PlannableExpression {
-    func indexTerms(for variable: PredicateExpressions.VariableID) -> [IndexTerm]
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan?
 }
 
 protocol PredicateVariableOperand {
@@ -56,23 +47,23 @@ extension PredicateExpressions.Value: PredicateConstantOperand {
 }
 
 extension PredicateExpressions.Equal: PlannableExpression {
-    func indexTerms(for variable: PredicateExpressions.VariableID) -> [IndexTerm] {
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
         if let path = (lhs as? PredicatePathOperand)?.path(from: variable),
            let constant = (rhs as? PredicateConstantOperand)?.constant
         {
-            return [IndexTerm(path: IndexPath(path, elements: false), key: IndexKey(erased: constant))]
+            return .term(IndexTerm(path: IndexPath(path, elements: false), key: IndexKey(erased: constant)))
         }
         if let path = (rhs as? PredicatePathOperand)?.path(from: variable),
            let constant = (lhs as? PredicateConstantOperand)?.constant
         {
-            return [IndexTerm(path: IndexPath(path, elements: false), key: IndexKey(erased: constant))]
+            return .term(IndexTerm(path: IndexPath(path, elements: false), key: IndexKey(erased: constant)))
         }
-        return []
+        return nil
     }
 }
 
 extension PredicateExpressions.Comparison: PlannableExpression {
-    func indexTerms(for variable: PredicateExpressions.VariableID) -> [IndexTerm] {
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
         var range = IndexRange()
         let inclusive = op == .lessThanOrEqual || op == .greaterThanOrEqual
         var below = op == .lessThan || op == .lessThanOrEqual
@@ -88,7 +79,7 @@ extension PredicateExpressions.Comparison: PlannableExpression {
             // `constant < property` bounds the property from below.
             (path, constant, below) = (right, value, !below)
         } else {
-            return []
+            return nil
         }
         if below {
             range.upper = IndexKey(erased: constant)
@@ -97,22 +88,44 @@ extension PredicateExpressions.Comparison: PlannableExpression {
             range.lower = IndexKey(erased: constant)
             range.lowerInclusive = inclusive
         }
-        return [IndexTerm(path: IndexPath(path, elements: false), range: range)]
+        return .term(IndexTerm(path: IndexPath(path, elements: false), range: range))
     }
 }
 
 extension PredicateExpressions.SequenceContains: PlannableExpression {
-    func indexTerms(for variable: PredicateExpressions.VariableID) -> [IndexTerm] {
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
         guard let path = (sequence as? PredicatePathOperand)?.path(from: variable),
               let constant = (element as? PredicateConstantOperand)?.constant
-        else { return [] }
-        return [IndexTerm(path: IndexPath(path, elements: true), key: IndexKey(erased: constant))]
+        else { return nil }
+        return .term(IndexTerm(path: IndexPath(path, elements: true), key: IndexKey(erased: constant)))
     }
 }
 
 extension PredicateExpressions.Conjunction: PlannableExpression {
-    func indexTerms(for variable: PredicateExpressions.VariableID) -> [IndexTerm] {
-        ((lhs as? PlannableExpression)?.indexTerms(for: variable) ?? [])
-            + ((rhs as? PlannableExpression)?.indexTerms(for: variable) ?? [])
+    /// Either side alone narrows an `&&`, so unplannable sides are dropped.
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
+        let plans = [lhs, rhs].compactMap { ($0 as? PlannableExpression)?.indexPlan(for: variable) }
+        return plans.isEmpty ? nil : .all(plans)
+    }
+}
+
+extension PredicateExpressions.Disjunction: PlannableExpression {
+    /// An `||` narrows only when both sides do.
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
+        guard let left = (lhs as? PlannableExpression)?.indexPlan(for: variable),
+              let right = (rhs as? PlannableExpression)?.indexPlan(for: variable)
+        else { return nil }
+        return .any([left, right])
+    }
+}
+
+extension PredicateExpressions.SequenceStartsWith: PlannableExpression {
+    /// `string.starts(with:)` becomes the range of strings from the prefix up to the next prefix of the same length.
+    func indexPlan(for variable: PredicateExpressions.VariableID) -> IndexPlan? {
+        guard let path = (base as? PredicatePathOperand)?.path(from: variable),
+              let text = (prefix as? PredicateConstantOperand)?.constant?.base as? String,
+              let range = IndexRange(prefix: text)
+        else { return nil }
+        return .term(IndexTerm(path: IndexPath(path, elements: false), range: range))
     }
 }

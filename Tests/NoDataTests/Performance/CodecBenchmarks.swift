@@ -52,7 +52,7 @@ struct CodecBenchmarks {
             print("JSON decode per document: JSONDecoder \(foundation / encoded.count), direct \(jsonDirect / encoded.count)")
             start = clock.now
             for document in documents {
-                _ = try ProtobufValueCodec.encode(ProtobufValueEncoder.encode(document))
+                _ = try ProtobufValueEncoder.encodeWire(document)
             }
             let encode = start.duration(to: clock.now)
             print(

@@ -67,6 +67,26 @@ struct DocumentTable: Sequence, ExpressibleByDictionaryLiteral {
         }
     }
 
+    /// Live documents in journal order, so scans read each record once. Sorts plain integers rather than
+    /// tuples holding strings, which avoids reference counting during the sort.
+    func fileOrder() -> [(id: String, location: RecordLocation)] {
+        var order: [(offset: UInt64, position: UInt32, number: UInt32)] = []
+        order.reserveCapacity(count)
+        for number in ids.indices where !ids[number].isEmpty {
+            order.append((locations[number].offset, UInt32(locations[number].position), UInt32(number)))
+        }
+        order.sort { ($0.offset, $0.position) < ($1.offset, $1.position) }
+        return order.map { (id: ids[Int($0.number)], location: locations[Int($0.number)]) }
+    }
+
+    /// Checks `likely` first, which skips hashing when a cache lists documents in table order.
+    func number(of id: String, likely: UInt32) -> UInt32? {
+        if Int(likely) < ids.count, ids[Int(likely)] == id {
+            return likely
+        }
+        return number(of: id)
+    }
+
     func id(of number: UInt32) -> String {
         ids[Int(number)]
     }
@@ -109,14 +129,21 @@ struct DocumentTable: Sequence, ExpressibleByDictionaryLiteral {
         return slots
     }
 
+    /// One hash and one probe: the walk that looks for `id` ends at the empty slot it is inserted into.
     private mutating func upsert(_ id: String, _ location: RecordLocation) {
-        if let number = number(of: id) {
-            liveBytes = liveBytes - Self.size(of: locations[Int(number)]) + Self.size(of: location)
-            locations[Int(number)] = location
-            return
-        }
         if slots.count * 3 < (count + 1) * 4 {
             rehash(to: Self.slotCount(for: count + 1))
+        }
+        let mask = slots.count - 1
+        var slot = id.hashValue & mask
+        while slots[slot] != 0 {
+            let existing = Int(slots[slot] - 1)
+            if ids[existing] == id {
+                liveBytes = liveBytes - Self.size(of: locations[existing]) + Self.size(of: location)
+                locations[existing] = location
+                return
+            }
+            slot = (slot + 1) & mask
         }
         let number: UInt32
         if let reused = freeNumbers.popLast() {
@@ -127,11 +154,6 @@ struct DocumentTable: Sequence, ExpressibleByDictionaryLiteral {
             number = UInt32(ids.count)
             ids.append(id)
             locations.append(location)
-        }
-        let mask = slots.count - 1
-        var slot = id.hashValue & mask
-        while slots[slot] != 0 {
-            slot = (slot + 1) & mask
         }
         slots[slot] = number + 1
         count += 1
